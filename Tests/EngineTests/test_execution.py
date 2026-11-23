@@ -110,6 +110,9 @@ class ExecutionTests(unittest.TestCase):
         self.engine.process(core.MessageTask("event", "message", "group", "发送人", tuple(refs)))
         return [event for event in self.events if event["type"] == "task_update"][-1]
 
+    def notifications(self):
+        return [event for event in self.events if event["type"] == "notification"]
+
     def mr_state(self, ref):
         state = {}
         for event in self.events:
@@ -133,6 +136,23 @@ class ExecutionTests(unittest.TestCase):
         ])
         self.assertEqual(result["status"], "completed")
         self.assertEqual(self.receipts, ["message"])
+        notification = self.notifications()[-1]
+        self.assertEqual(notification["title"], "代码审批处理完成")
+        self.assertEqual(
+            notification["message"],
+            "1 个 MR 已合并 · 已添加收到\nerp/core!1 · 本人 审批并合并",
+        )
+
+    def test_notifications_use_one_line_per_mr_without_ownership_labels(self):
+        self.process(self.glab.add(1), self.glab.add(2))
+        notification = self.notifications()[-1]
+        self.assertEqual(
+            notification["message"],
+            "2 个 MR 已合并 · 已添加收到\n"
+            "erp/core!1 · 本人 审批并合并\n"
+            "erp/core!2 · 本人 审批并合并",
+        )
+        self.assertNotIn("本机", notification["message"])
 
     def test_completion_is_visible_before_final_approver_refresh(self):
         ref = self.glab.add()
@@ -315,10 +335,13 @@ class ExecutionTests(unittest.TestCase):
         self.assertFalse(mr["owned_merge"])
         self.assertEqual(result["owned_merge_count"], 0)
         self.assertEqual(result["other_merge_count"], 1)
-        self.assertIn("本机合并 0 个，其他成员合并 1 个", result["summary"])
-        self.assertIn("审批人 本人（本机参与）", result["mr_summaries"][0])
-        self.assertIn("合并人 协作成员（其他成员）", result["mr_summaries"][0])
+        self.assertNotIn("本机", result["summary"])
+        self.assertIn("审批人 本人", result["mr_summaries"][0])
+        self.assertIn("合并人 协作成员", result["mr_summaries"][0])
         self.assertEqual(self.receipts, [])
+        notification = self.notifications()[-1]
+        self.assertEqual(notification["message"],
+                         "1 个 MR 已合并\nerp/core!1 · 本人 审批 · 协作成员 合并")
 
     def test_task_update_explains_each_mr_with_actual_people(self):
         ref = self.glab.add(state="merged", merged_by_id=20, merged_by_name="同事")
@@ -327,7 +350,7 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(result["status"], "completed")
         self.assertEqual(
             result["mr_summaries"],
-            ["erp/core!1：审批人 张三、本人（本机参与）；合并人 同事（其他成员）"],
+            ["erp/core!1：审批人 张三、本人 · 合并人 同事"],
         )
 
     def test_direct_client_prefetches_approval_state_while_details_are_loaded(self):

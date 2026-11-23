@@ -103,13 +103,13 @@ final class SettingsTests: XCTestCase {
     func testTaskUpdatesRetainMRDetailsAndPartialSuccess() {
         var task = ApprovalTask(["id": "task", "sender": "测试", "mrs": [["key": "project!1", "url": "https://example.test", "title": "保留标题"]]])
         task.merge(["status": "partial", "received": true, "merged_count": 1,
-                    "mr_summaries": ["project!1：审批人 张三（其他成员）；合并人 李四（本机）"],
+                    "mr_summaries": ["project!1：审批人 张三 · 合并人 李四"],
                     "error": "另一个 MR 失败"])
         XCTAssertEqual(task.mrs.first?.title, "保留标题")
         XCTAssertTrue(task.hasErrors)
         XCTAssertTrue(task.received)
         XCTAssertEqual(task.mergedCount, 1)
-        XCTAssertEqual(task.mrSummaries.first, "project!1：审批人 张三（其他成员）；合并人 李四（本机）")
+        XCTAssertEqual(task.mrSummaries.first, "project!1：审批人 张三 · 合并人 李四")
     }
 
     func testMRDetailsUseServerURLAndKeepItThroughProgressUpdates() {
@@ -144,7 +144,7 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(mr.status, "completed")
         XCTAssertEqual(mr.error, "")
         XCTAssertEqual(mr.actor, "当前账号")
-        XCTAssertEqual(mr.mergeSummary, "合并人：协作成员 · 其他成员")
+        XCTAssertEqual(mr.mergeSummary, "合并人：协作成员")
         XCTAssertEqual(mr.ownedMerge, false)
     }
 
@@ -154,28 +154,28 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(mr.ownedMerge, false)
         let knownOther = MRItem(["key": "project!1", "status": "completed", "merged_by": "",
                                  "merge_owner_known": true, "owned_merge": false])
-        XCTAssertEqual(knownOther.mergeSummary, "合并人：其他成员（GitLab 未返回姓名）")
+        XCTAssertEqual(knownOther.mergeSummary, "合并人：GitLab 未返回")
     }
 
-    func testApprovalParticipantsDistinguishLocalAndOtherMembers() {
+    func testApprovalAndMergeSummariesListActualPeople() {
         var mr = MRItem(["key": "project!1", "status": "completed"])
         mr.merge(["approvers": ["张三", "李四"], "approvals_known": true, "approved_by_own": false])
-        XCTAssertEqual(mr.approvalSummary, "审批人：张三、李四 · 均为其他成员")
+        XCTAssertEqual(mr.approvalSummary, "审批人：张三、李四")
         mr.merge(["approvers": ["张三", "当前账号"], "approved_by_own": true,
                   "merged_by": "当前账号", "merge_owner_known": true, "owned_merge": true])
-        XCTAssertEqual(mr.approvalSummary, "审批人：张三、当前账号 · 本机参与")
-        XCTAssertEqual(mr.mergeSummary, "合并人：当前账号 · 本机")
+        XCTAssertEqual(mr.approvalSummary, "审批人：张三、当前账号")
+        XCTAssertEqual(mr.mergeSummary, "合并人：当前账号")
     }
 
     func testApprovalAndMergeIdentityUnknownStatesAreExplicit() {
         let unloaded = MRItem(["key": "project!1", "status": "completed"])
-        XCTAssertEqual(unloaded.approvalSummary, "审批：审批人未获取")
+        XCTAssertEqual(unloaded.approvalSummary, "审批人：未获取")
         var knownEmpty = MRItem(["key": "project!1"])
         knownEmpty.merge(["approvals_known": true])
-        XCTAssertEqual(knownEmpty.approvalSummary, "审批：GitLab 未返回审批人")
+        XCTAssertEqual(knownEmpty.approvalSummary, "审批人：GitLab 未返回")
         var namedWithoutOwner = MRItem(["key": "project!1"])
         namedWithoutOwner.merge(["merged_by": "同事"])
-        XCTAssertEqual(namedWithoutOwner.mergeSummary, "合并人：同事 · 归属未知")
+        XCTAssertEqual(namedWithoutOwner.mergeSummary, "合并人：同事")
     }
 
     func testTaskUpdateKeepsSeparateMergeCounts() {
@@ -200,12 +200,12 @@ final class SettingsTests: XCTestCase {
         ])
         XCTAssertEqual(
             task.resolvedMRSummaries,
-            ["project!1：审批人 张三（其他成员）；合并人 协作成员（其他成员）"]
+            ["project!1：审批人 张三 · 合并人 协作成员"]
         )
         task.mrs[0].merge(["approvers": ["张三", "当前账号"], "approved_by_own": true])
         XCTAssertEqual(
             task.resolvedMRSummaries,
-            ["project!1：审批人 张三、当前账号（本机参与）；合并人 协作成员（其他成员）"]
+            ["project!1：审批人 张三、当前账号 · 合并人 协作成员"]
         )
     }
 }
@@ -225,7 +225,7 @@ final class SettingsTests: XCTestCase {
         tests.testSenderAvatarUpdatesKeepRequestAndMRState()
         tests.testConfirmedMergeReplacesErrorWithActualMerger()
         tests.testConfirmedMergeWithoutMergerKeepsIdentityUnknown()
-        tests.testApprovalParticipantsDistinguishLocalAndOtherMembers()
+        tests.testApprovalAndMergeSummariesListActualPeople()
         tests.testApprovalAndMergeIdentityUnknownStatesAreExplicit()
         tests.testTaskUpdateKeepsSeparateMergeCounts()
         tests.testMRSummaryFollowsBackgroundApproverRefresh()

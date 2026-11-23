@@ -216,43 +216,30 @@ struct MRItem: Identifiable, Equatable {
     var createdAt = ""
     var updatedAt = ""
     var approvalSummary: String {
-        if !approvalsKnown { return "审批：审批人未获取" }
-        if approvers.isEmpty { return "审批：GitLab 未返回审批人" }
-        let names = approvers.joined(separator: "、")
-        return approvedByOwn ? "审批人：\(names) · 本机参与" : "审批人：\(names) · 均为其他成员"
+        if !approvalsKnown { return "审批人：未获取" }
+        if approvers.isEmpty { return "审批人：GitLab 未返回" }
+        return "审批人：\(approvers.joined(separator: "、"))"
     }
     var mergeSummary: String {
-        if mergedBy.isEmpty {
-            guard mergeOwnerKnown else { return "合并人：GitLab 未返回" }
-            return ownedMerge
-                ? "合并人：本机（GitLab 未返回姓名）"
-                : "合并人：其他成员（GitLab 未返回姓名）"
-        }
-        guard mergeOwnerKnown else { return "合并人：\(mergedBy) · 归属未知" }
-        return ownedMerge ? "合并人：\(mergedBy) · 本机" : "合并人：\(mergedBy) · 其他成员"
+        mergedBy.isEmpty ? "合并人：GitLab 未返回" : "合并人：\(mergedBy)"
     }
     var resultSummary: String {
         var parts: [String] = []
         if approvalsKnown {
             let names = approvers.isEmpty ? "未返回" : approvers.joined(separator: "、")
-            parts.append("审批人 \(names)（\(approvedByOwn ? "本机参与" : "其他成员")）")
+            parts.append("审批人 \(names)")
         } else {
             parts.append("审批人未获取")
         }
         if status == "completed" || !mergedBy.isEmpty || mergeOwnerKnown || ownedMerge {
-            if mergedBy.isEmpty {
-                parts.append("合并人未返回")
-            } else {
-                let ownership = ownedMerge ? "本机" : mergeOwnerKnown ? "其他成员" : "归属未知"
-                parts.append("合并人 \(mergedBy)（\(ownership)）")
-            }
+            parts.append(mergedBy.isEmpty ? "合并人未返回" : "合并人 \(mergedBy)")
         } else if status == "failed" {
             let failedStage = ["preflight": "检查", "approval": "审批", "merge": "合并"][stage] ?? "处理"
             parts.append("\(failedStage)失败")
         } else {
             parts.append("未完成")
         }
-        return "\(key)：" + parts.joined(separator: "；")
+        return "\(key)：" + parts.joined(separator: " · ")
     }
 
     init(_ data: [String: Any]) {

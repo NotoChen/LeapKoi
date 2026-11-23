@@ -469,11 +469,6 @@ class ApplicationEngine(core.ApprovalEngine):
             f"{total} 个 MR：已完成 {len(results)} 个，"
             f"正在处理 {total - len(results)} 个"
         )
-        if merges:
-            summary += f"（本机合并 {owned} 个，其他成员合并 {other_owner} 个"
-            if unknown_owner:
-                summary += f"，合并人未知 {unknown_owner} 个"
-            summary += "）"
         self.events.send(
             "task_update",
             id=task.event_key,
@@ -564,16 +559,16 @@ class ApplicationEngine(core.ApprovalEngine):
         status = "stopped" if stopped else "completed"
         if not stopped and errors:
             status = "partial" if approvals or merges or owned else "failed"
-        summary = f"{total} 个 MR：本次本机审批 {approvals} 个，已合并 {merges} 个"
+        summary_parts = [f"{total} 个 MR"]
+        if approvals:
+            summary_parts.append(f"已审批 {approvals} 个")
         if merges:
-            summary += f"（本机合并 {owned} 个，其他成员合并 {other_owner} 个"
-            if unknown_owner:
-                summary += f"，合并人未知 {unknown_owner} 个"
-            summary += "）"
+            summary_parts.append(f"已合并 {merges} 个")
         if stopped_count:
-            summary += f"，{stopped_count} 个未完成"
+            summary_parts.append(f"{stopped_count} 个未完成")
         if errors:
-            summary += f"，{len(errors)} 个处理失败"
+            summary_parts.append(f"{len(errors)} 个处理失败")
+        summary = "，".join(summary_parts)
         if stopped:
             summary = f"监听已停止：{summary}"
 
@@ -620,53 +615,29 @@ class ApplicationEngine(core.ApprovalEngine):
                 summary += f"，添加收到失败：{receipt_error}"
             emit_task_update()
 
-        notification_summary = summary
-        if mr_summaries:
-            notification_summary += "；" + "；".join(mr_summaries)
+        notification_body = core.notification_message(
+            total,
+            task.refs,
+            results,
+            received=received,
+            receipt_error=receipt_error,
+            stopped_count=stopped_count,
+        )
         if stopped:
-            self.notifier.send("代码审批已停止", notification_summary, task.sender_name, task_id=task.event_key)
+            self.notifier.send("代码审批已停止", notification_body, task.sender_name, task_id=task.event_key)
         else:
             self.notifier.send(
                 "代码审批处理完成" if status == "completed"
                 else "代码审批处理失败" if status == "failed"
                 else "代码审批部分完成",
-                notification_summary,
+                notification_body,
                 task.sender_name,
                 task_id=task.event_key,
             )
 
     @staticmethod
     def _mr_result_summary(ref: core.MRRef, result: core.MRResult) -> str:
-        parts: list[str] = []
-        if result.approvals_known:
-            names = "、".join(result.approvers) or "未返回"
-            ownership = "本机参与" if result.approved_by_own else "其他成员"
-            parts.append(f"审批人 {names}（{ownership}）")
-        else:
-            parts.append("审批人未获取")
-
-        if result.merged_count:
-            if result.merged_by:
-                ownership = (
-                    "本机"
-                    if result.owned_merge
-                    else "其他成员"
-                    if result.merge_owner_known
-                    else "归属未知"
-                )
-                parts.append(f"合并人 {result.merged_by}（{ownership}）")
-            else:
-                parts.append("合并人未返回")
-        elif result.error:
-            stage = {
-                "preflight": "检查",
-                "approval": "审批",
-                "merge": "合并",
-            }.get(result.stage, "处理")
-            parts.append(f"{stage}失败")
-        else:
-            parts.append("未完成")
-        return f"{ref.key}：" + "；".join(parts)
+        return core.mr_result_summary(ref, result)
 
 
 class ApplicationRuntime(core.ListenerRuntime):

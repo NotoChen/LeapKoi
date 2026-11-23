@@ -255,7 +255,7 @@ struct TaskDetailView: View {
                         HStack {
                             Text("逐个 MR 结果").font(.system(size: 12, weight: .semibold))
                             Spacer()
-                            Text("按实际账号归属").font(.system(size: 10)).foregroundStyle(.tertiary)
+                            Text("按实际审批与合并人").font(.system(size: 10)).foregroundStyle(.tertiary)
                         }
                         ForEach(task.resolvedMRSummaries.indices, id: \.self) { index in
                             Text(task.resolvedMRSummaries[index])
@@ -338,7 +338,7 @@ struct MRCard: View {
                         meta("作者", mr.author)
                     }
                     if !mr.actor.isEmpty {
-                        meta("本机审批账号", mr.actor)
+                        meta("审批账号", mr.actor)
                     }
                     Spacer(minLength: 0)
                 }

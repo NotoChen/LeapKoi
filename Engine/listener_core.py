@@ -849,6 +849,93 @@ class MRResult:
     stage: str = ""
 
 
+def _stage_label(stage: str) -> str:
+    return {"preflight": "检查", "approval": "审批", "merge": "合并"}.get(stage, "处理")
+
+
+def _approver_names(result: MRResult) -> list[str]:
+    if not result.approvals_known:
+        return []
+    return [name for name in result.approvers if name]
+
+
+def mr_action_summary(result: MRResult) -> str:
+    """Describe one MR by the people GitLab reported, without machine jargon."""
+    names = _approver_names(result)
+    if result.merged_count:
+        merged_by = result.merged_by.strip()
+        if merged_by and len(names) == 1 and names[0] == merged_by:
+            return f"{merged_by} 审批并合并"
+        parts: list[str] = []
+        if names:
+            parts.append(f"{'、'.join(names)} 审批")
+        parts.append(f"{merged_by} 合并" if merged_by else "已合并")
+        return " · ".join(parts)
+    if result.error:
+        return f"{_stage_label(result.stage)}失败"
+    return "未完成"
+
+
+def mr_result_summary(ref: MRRef, result: MRResult) -> str:
+    """One detail row: actual approvers and merger only."""
+    names = _approver_names(result)
+    if not result.approvals_known:
+        approval = "审批人未获取"
+    elif names:
+        approval = f"审批人 {'、'.join(names)}"
+    else:
+        approval = "审批人未返回"
+    if result.merged_count:
+        merge = f"合并人 {result.merged_by}" if result.merged_by else "合并人未返回"
+    elif result.error:
+        merge = f"{_stage_label(result.stage)}失败"
+    else:
+        merge = "未完成"
+    return f"{ref.key}：{approval} · {merge}"
+
+
+def notification_message(
+    total: int,
+    refs: tuple[MRRef, ...],
+    results: Mapping[int, MRResult],
+    *,
+    received: bool = False,
+    receipt_error: str = "",
+    stopped_count: int = 0,
+) -> str:
+    """Build a short notification body: one headline plus one line per MR."""
+    approvals = sum(result.approved_count for result in results.values())
+    merges = sum(result.merged_count for result in results.values())
+    errors = sum(1 for result in results.values() if result.error)
+    parts: list[str] = []
+    if merges:
+        parts.append(f"{merges} 个 MR 已合并")
+    elif approvals:
+        parts.append(f"{approvals} 个 MR 已审批")
+    if errors:
+        parts.append(f"{errors} 个处理失败")
+    if stopped_count:
+        parts.append(f"{stopped_count} 个未完成")
+    if received:
+        parts.append("已添加收到")
+    if not parts:
+        parts.append(f"{total} 个 MR 已处理")
+    lines = [" · ".join(parts)]
+    rows = [
+        f"{refs[index - 1].key} · {mr_action_summary(results[index])}"
+        for index in range(1, total + 1)
+        if index in results
+    ]
+    limit = 3
+    lines.extend(rows[:limit])
+    remaining = total - min(len(rows), limit)
+    if remaining > 0:
+        lines.append(f"另有 {remaining} 个 MR")
+    if receipt_error:
+        lines.append(f"添加收到失败：{receipt_error}")
+    return "\n".join(lines)
+
+
 @dataclass(frozen=True)
 class MessageTask:
     event_key: str
@@ -2505,8 +2592,6 @@ class ApprovalEngine:
         no_received_reasons: set[str] = set()
         approval_count = 0
         merge_count = 0
-        owned_merge_count = 0
-        unknown_merge_count = 0
         errors: list[str] = []
 
         results: dict[int, MRResult] = {}
@@ -2529,68 +2614,59 @@ class ApprovalEngine:
             approval_count += result.approved_count
             merge_count += result.merged_count
             no_received_reasons.update(result.no_received_reasons)
-            if result.merged_count and result.owned_merge:
-                owned_merge_count += 1
-            if result.merged_count and not result.owned_merge and not result.merge_owner_known:
-                unknown_merge_count += 1
             if result.error is not None:
                 errors.append(result.error)
 
-        other_merge_count = max(0, merge_count - owned_merge_count - unknown_merge_count)
-        summary = (
-            f"共 {total} 个 MR：本次本机审批 {approval_count} 个，"
-            f"已合并 {merge_count} 个"
-        )
+        summary_parts = [f"{total} 个 MR"]
+        if approval_count:
+            summary_parts.append(f"已审批 {approval_count} 个")
         if merge_count:
-            summary += (
-                f"（本机合并 {owned_merge_count} 个，其他成员合并 {other_merge_count} 个"
-            )
-            if unknown_merge_count:
-                summary += f"，合并人未知 {unknown_merge_count} 个"
-            summary += "）"
+            summary_parts.append(f"已合并 {merge_count} 个")
+        summary = "，".join(summary_parts)
 
         if errors:
-            summary += f"；{len(errors)} 个 MR 处理失败，未点击“收到”"
+            summary += f"，{len(errors)} 个处理失败，未添加收到"
             self.console.warning(summary)
             for error in errors:
                 self.console.warning(f"失败明细：{error}")
             self.notifier.send(
                 "代码审批部分完成",
-                summary,
+                notification_message(total, task.refs, results),
                 subtitle=f"发送人：{task.sender_name}",
             )
             return
 
         if not any(result.receipt_eligible for result in results.values()):
-            reason = "；".join(sorted(no_received_reasons)) or "所有 MR 均由其他人员合并"
+            reason = "；".join(sorted(no_received_reasons)) or "合并均由其他成员完成"
             self.console.warning(
-                "全部 MR 均已合并，但没有任何 MR 由当前账号合并，"
-                f"不点击“收到”：{reason}"
+                "全部 MR 均已合并，但没有由当前账号完成的合并，"
+                f"不添加收到：{reason}"
             )
             self.notifier.send(
                 "代码审批处理完成",
-                f"{total} 个 MR 均已合并；没有 MR 由当前账号合并，"
-                f"未点击“收到”：{reason}",
+                notification_message(total, task.refs, results)
+                + f"\n未添加收到：{reason}",
                 subtitle=f"发送人：{task.sender_name}",
             )
             return
 
-        self._wait_until_unlocked("点击“收到”")
+        self._wait_until_unlocked("添加收到")
         try:
             self.dws.add_received(task.conversation_id, task.message_id)
         except AutomationError as error:
-            message = f"{summary}；但添加“收到”失败：{error}"
+            message = f"{summary}，添加收到失败：{error}"
             self.console.error(message)
             self.notifier.send(
                 "代码审批已完成但收到失败",
-                message,
+                notification_message(total, task.refs, results,
+                                     receipt_error=str(error)),
                 subtitle=f"发送人：{task.sender_name}",
             )
             return
         self.console.success("已给原钉钉消息添加“👌 收到”表态")
         self.notifier.send(
             "代码审批处理完成",
-            f"{summary}，并已点击“收到”",
+            notification_message(total, task.refs, results, received=True),
             subtitle=f"发送人：{task.sender_name}",
         )
 
