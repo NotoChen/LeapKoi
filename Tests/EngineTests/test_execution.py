@@ -447,6 +447,82 @@ class ExecutionTests(unittest.TestCase):
         self.assertIn("仍显示未合并", result["error"])
         self.assertEqual(self.receipts, [])
 
+    def test_timed_out_merge_with_locked_state_waits_for_the_server_result(self):
+        ref = self.glab.add()
+        self.settings["merge_timeout_seconds"] = 5
+        self.settings["merge_poll_seconds"] = 0.01
+        polls = {"count": 0}
+        original_details = self.glab.details
+
+        def timed_out_merge(ref, sha, use_leader=False):
+            self.glab.calls.append(("merge", ref.iid, sha, use_leader))
+            self.glab.items[ref.iid] = replace(self.glab.items[ref.iid], state="locked")
+            raise core.AutomationError(
+                f"合并 {ref.key}失败：请求超时",
+                "socket timed out",
+                retryable=True,
+            )
+
+        def details(ref):
+            current = original_details(ref)
+            if current.state == "locked":
+                polls["count"] += 1
+                if polls["count"] >= 2:
+                    current = replace(
+                        current,
+                        state="merged",
+                        merged_by_id=1,
+                        merged_by_name="本人",
+                    )
+                    self.glab.items[ref.iid] = current
+            return current
+
+        with patch.object(self.glab, "details", side_effect=details), \
+                patch.object(self.glab, "merge", side_effect=timed_out_merge) as merge:
+            result = self.process(ref)
+        self.assertEqual(merge.call_count, 1)
+        self.assertEqual(polls["count"], 2)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["merged_count"], 1)
+        self.assertEqual(result["error"], "")
+        mr = self.mr_state(ref)
+        self.assertEqual((mr["status"], mr["merged_by"], mr["error"]),
+                         ("completed", "本人", ""))
+        self.assertTrue(mr["owned_merge"])
+        self.assertEqual(self.receipts, ["message"])
+
+    def test_preflight_locked_mr_is_treated_as_an_in_flight_merge(self):
+        ref = self.glab.add(state="locked")
+        self.settings["merge_timeout_seconds"] = 5
+        self.settings["merge_poll_seconds"] = 0.01
+        original_details = self.glab.details
+        locked_reads = {"count": 0}
+
+        def details(ref):
+            current = original_details(ref)
+            if current.state == "locked":
+                locked_reads["count"] += 1
+                if locked_reads["count"] >= 2:
+                    current = replace(
+                        current,
+                        state="merged",
+                        merged_by_id=20,
+                        merged_by_name="协作成员",
+                    )
+                    self.glab.items[ref.iid] = current
+            return current
+
+        with patch.object(self.glab, "details", side_effect=details):
+            result = self.process(ref)
+        self.assertEqual(locked_reads["count"], 2)
+        self.assertFalse(any(call[0] in {"approve", "merge"} for call in self.glab.calls))
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["merged_count"], 1)
+        mr = self.mr_state(ref)
+        self.assertEqual((mr["status"], mr["merged_by"]), ("completed", "协作成员"))
+        self.assertFalse(mr["owned_merge"])
+        self.assertEqual(self.receipts, [])
+
     def test_merge_405_with_closed_mr_reports_closed_not_merged(self):
         ref = self.glab.add()
         def conflict(ref, sha, use_leader=False):

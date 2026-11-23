@@ -39,6 +39,10 @@ RECENT_MESSAGE_LIMIT = 2048
 COMMAND_TIMEOUT_SECONDS = 90
 MERGE_VERIFY_TIMEOUT_SECONDS = 60
 MERGE_VERIFY_INTERVAL_SECONDS = 2
+# GitLab reports "locked" while it is applying a merge. It is a transient
+# state, not a terminal one: a merge PUT that timed out locally is usually
+# still being processed server-side when the follow-up read returns it.
+MERGE_IN_PROGRESS_STATE = "locked"
 RETRY_ATTEMPTS = 3
 RETRY_DELAYS_SECONDS = (2, 5)
 MAX_ERROR_DETAIL_LENGTH = 500
@@ -2006,8 +2010,14 @@ class ApprovalEngine:
     def _preflight_one(self, ref: MRRef, index: int, total: int) -> MRPlan:
         self._preload_approvals(ref)
         details = self.glab.details(ref)
-        self._details_loaded(details)
         prefix = f"[{index}/{total}] {ref.key}"
+        if details.state == MERGE_IN_PROGRESS_STATE:
+            # Another member (or a duplicate message) may already be merging
+            # this MR. Wait for GitLab to publish the final state instead of
+            # treating the transient lock as an unsupported MR state.
+            self.console.info(f"{prefix} GitLab 正在合并，等待最终状态")
+            details = self._wait_for_settled_details(ref, details)
+        self._details_loaded(details)
         if not details.state:
             raise AutomationError(f"{prefix} 缺少状态")
 
@@ -2151,21 +2161,36 @@ class ApprovalEngine:
             retry_delays=self.retry_delays,
         )
 
-    def _wait_until_merged(self, plan: MRPlan, initial: MRDetails | None = None) -> MRDetails:
+    def _wait_for_settled_details(self, ref: MRRef, initial: MRDetails) -> MRDetails:
+        """Poll while GitLab keeps the MR in its transient locked state."""
         deadline = time.monotonic() + self.merge_verify_timeout_seconds
-        last_details = initial if initial is not None else self.glab.details(plan.ref)
-        while last_details.state != "merged":
-            if last_details.state == "closed":
-                raise AutomationError(f"{plan.ref.key} 已关闭而非合并")
+        details = initial
+        while details.state == MERGE_IN_PROGRESS_STATE:
             if time.monotonic() >= deadline:
                 raise AutomationError(
-                    f"{plan.ref.key} 在 {self.merge_verify_timeout_seconds} 秒内未确认合并，"
+                    f"{ref.key} 正在合并，未在 {self.merge_verify_timeout_seconds} 秒内完成",
+                    retryable=True,
+                )
+            if self.stop_event.wait(self.merge_verify_interval_seconds):
+                raise ProcessingStopped(f"监听正在停止，未继续确认{ref.key}的合并状态")
+            details = self.glab.details(ref)
+        return details
+
+    def _wait_until_merged(self, ref: MRRef, initial: MRDetails | None = None) -> MRDetails:
+        deadline = time.monotonic() + self.merge_verify_timeout_seconds
+        last_details = initial if initial is not None else self.glab.details(ref)
+        while last_details.state != "merged":
+            if last_details.state == "closed":
+                raise AutomationError(f"{ref.key} 已关闭而非合并")
+            if time.monotonic() >= deadline:
+                raise AutomationError(
+                    f"{ref.key} 在 {self.merge_verify_timeout_seconds} 秒内未确认合并，"
                     "GitLab 仍显示未合并",
                     retryable=True,
                 )
             if self.stop_event.wait(self.merge_verify_interval_seconds):
-                raise ProcessingStopped(f"监听正在停止，未继续确认{plan.ref.key}的合并状态")
-            last_details = self.glab.details(plan.ref)
+                raise ProcessingStopped(f"监听正在停止，未继续确认{ref.key}的合并状态")
+            last_details = self.glab.details(ref)
         return last_details
 
     @staticmethod
@@ -2188,6 +2213,13 @@ class ApprovalEngine:
     def _check_merge_candidate(plan: MRPlan, current: MRDetails) -> None:
         if current.state == "closed":
             raise AutomationError(f"{plan.ref.key} 已关闭，未合并")
+        if current.state == MERGE_IN_PROGRESS_STATE:
+            # Callers normally wait for this state, but keep the check honest
+            # if a new path reaches it: a lock is temporary and retryable.
+            raise AutomationError(
+                f"{plan.ref.key} 正在合并中，尚未返回最终状态",
+                retryable=True,
+            )
         if current.state != "opened":
             raise AutomationError(f"{plan.ref.key} 状态不支持合并：{current.state or '未知'}")
         if current.sha != plan.details.sha:
@@ -2207,6 +2239,8 @@ class ApprovalEngine:
             current = self.glab.details(plan.ref)
             if current.state == "merged":
                 return current
+            if current.state == MERGE_IN_PROGRESS_STATE:
+                return self._wait_until_merged(plan.ref, current)
             self._check_merge_candidate(plan, current)
         self._wait_until_unlocked("合并")
         merge_error: AutomationError | None = None
@@ -2230,6 +2264,12 @@ class ApprovalEngine:
                 raise self._verification_error(error, verification_error) from verification_error
             if current.state == "merged":
                 return current
+            if current.state == MERGE_IN_PROGRESS_STATE:
+                # A timeout on the merge write does not mean the merge failed:
+                # GitLab keeps the MR locked until its merge finishes. Wait for
+                # that result instead of reporting the transient lock as an
+                # unsupported state.
+                return self._wait_until_merged(plan.ref, current)
             try:
                 self._check_merge_candidate(plan, current)
             except AutomationError as state_error:
@@ -2256,7 +2296,7 @@ class ApprovalEngine:
             initial = merged_details
 
         try:
-            return self._wait_until_merged(plan, initial)
+            return self._wait_until_merged(plan.ref, initial)
         except AutomationError as wait_error:
             if merge_error is None:
                 raise
@@ -2378,10 +2418,15 @@ class ApprovalEngine:
         except AutomationError as error:
             # Approval can also lose a race with another merger. Before
             # reporting a terminal failure, reconcile once more without writes.
+            # A locked MR has a merge in flight; wait for its final state so a
+            # timed-out merge response is not reported as a failure.
             final_details = None
             if plan is not None:
                 try:
                     current = self.glab.details(ref)
+                    if current.state == MERGE_IN_PROGRESS_STATE:
+                        self.console.info(f"{prefix} GitLab 仍在合并，等待最终状态")
+                        current = self._wait_until_merged(ref, current)
                     if current.state == "merged":
                         final_details = current
                 except AutomationError as verification_error:

@@ -6,12 +6,13 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import re
 import threading
 import time
-from typing import Callable
-from urllib.parse import urlsplit
+from typing import Any, Callable, Mapping
+from urllib.parse import urlencode, urlsplit
 
 import listener_core as core
 
 AVATAR_HOST_SUFFIXES = ("dingtalk.com", "alicdn.com")
+GITLAB_AVATAR_HOST_SUFFIXES = ("gravatar.com",)
 AVATAR_FAILURE_TTL_SECONDS = 60
 
 
@@ -148,6 +149,23 @@ def avatar_url(value: object) -> str:
     return f"https://static-legacy.dingtalk.com/media/{encoded}_{width}_{height}.{extension}_128x128.jpg"
 
 
+def resolve_sender_contact(
+    dws: core.DwsClient,
+    contact: core.ContactCandidate,
+) -> core.ContactCandidate:
+    """Resolve the sender's employee record (userId) by exact open id."""
+    if not contact.open_dingtalk_id:
+        return contact
+    try:
+        contacts = dws.search_contacts(contact.name)
+    except core.AutomationError:
+        return contact
+    for candidate in contacts:
+        if candidate.open_dingtalk_id == contact.open_dingtalk_id:
+            return candidate
+    return contact
+
+
 def lookup_sender_avatar(dws: core.DwsClient, contact: core.ContactCandidate) -> str:
     group_avatar = avatar_url(contact.avatar_media_id)
     if group_avatar:
@@ -200,6 +218,124 @@ def lookup_sender_avatar(dws: core.DwsClient, contact: core.ContactCandidate) ->
     urls = {avatar_url(core.first_avatar_value(row)) for row in matches}
     urls.discard("")
     return urls.pop() if len(urls) == 1 else ""
+
+
+def gitlab_avatar_url(value: object, gitlab_host: str) -> str:
+    """Normalize a GitLab avatar URL, accepting only the trusted hosts."""
+    if not isinstance(value, str) or not value.strip() or not gitlab_host:
+        return ""
+    raw = value.strip()
+    if raw.startswith("//"):
+        raw = "https:" + raw
+    elif raw.startswith("/"):
+        # GitLab returns uploaded avatars as a path on the configured host.
+        raw = f"https://{gitlab_host}{raw}"
+    try:
+        parsed = urlsplit(raw)
+        hostname = (parsed.hostname or "").lower()
+        port = parsed.port
+    except ValueError:
+        return ""
+    if (
+        parsed.scheme.lower() not in {"http", "https"}
+        or not hostname
+        or parsed.username
+        or parsed.password
+        or port not in (None, 443)
+    ):
+        return ""
+    trusted = hostname == gitlab_host.lower() or any(
+        hostname == suffix or hostname.endswith("." + suffix)
+        for suffix in GITLAB_AVATAR_HOST_SUFFIXES
+    )
+    if not trusted:
+        return ""
+    if parsed.scheme.lower() == "http":
+        parsed = parsed._replace(scheme="https")
+    return parsed.geturl()
+
+
+def gitlab_username_hints(contact: core.ContactCandidate) -> list[str]:
+    """Derive GitLab usernames from the corporate DingTalk user id.
+
+    This installation uses ``<gitlab-username>.<initials>`` as the DingTalk
+    userId (for example ``jixing.fjw`` for GitLab user ``jixing``), so the
+    segment before the first dot is the strongest identity link available.
+    """
+    user_id = contact.user_id.strip()
+    if not user_id:
+        return []
+    hints: list[str] = []
+    for hint in (user_id.split(".", 1)[0], user_id):
+        hint = hint.strip()
+        if hint and all(hint.casefold() != existing.casefold() for existing in hints):
+            hints.append(hint)
+    return hints
+
+
+def lookup_gitlab_avatar(
+    glab: core.GlabClient,
+    contact: core.ContactCandidate,
+    gitlab_host: str,
+) -> str:
+    """Fall back to the sender's GitLab avatar when DingTalk has none.
+
+    Identity is resolved by exact GitLab username from the DingTalk user id
+    first; a name search is only a secondary fallback. Search results are
+    substring-based, so every match must be exact and unique. A conflicting
+    match stays unresolved instead of guessing which colleague the sender is.
+    """
+    name = contact.name.strip()
+    if not name or not gitlab_host:
+        return ""
+    users: list[Mapping[str, Any]] = []
+    seen_ids: set[Any] = set()
+    for hint in gitlab_username_hints(contact):
+        query = urlencode({"username": hint, "per_page": "20"})
+        try:
+            payload = glab.api(f"users?{query}", f"查询 {name} 的 GitLab 账号")
+        except core.AutomationError:
+            continue
+        if not isinstance(payload, list):
+            continue
+        for item in payload:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("state") or "active") != "active":
+                continue
+            if str(item.get("username") or "").strip().casefold() != hint.casefold():
+                continue
+            user_id = item.get("id")
+            if user_id in seen_ids:
+                continue
+            seen_ids.add(user_id)
+            users.append(item)
+    if len(users) > 1:
+        return ""
+    if users:
+        return gitlab_avatar_url(users[0].get("avatar_url"), gitlab_host)
+
+    query = urlencode({"search": name, "per_page": "20"})
+    try:
+        payload = glab.api(f"users?{query}", f"查询 {name} 的 GitLab 头像")
+    except core.AutomationError:
+        return ""
+    if not isinstance(payload, list):
+        return ""
+    folded = name.casefold()
+    matches = [
+        item
+        for item in payload
+        if isinstance(item, dict)
+        and str(item.get("state") or "active") == "active"
+        and (
+            str(item.get("name") or "").strip() == name
+            or str(item.get("username") or "").strip().casefold() == folded
+        )
+    ]
+    if len(matches) != 1:
+        return ""
+    return gitlab_avatar_url(matches[0].get("avatar_url"), gitlab_host)
 
 
 class SenderAvatars:

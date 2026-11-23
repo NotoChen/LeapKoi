@@ -81,4 +81,18 @@ final class AvatarTests: XCTestCase {
         XCTAssertTrue(AvatarImageCache.isAllowed(URL(string: "https://static-legacy.dingtalk.com/avatar.jpg")!))
         XCTAssertTrue(AvatarImageCache.isAllowed(URL(string: "https://avatars.alicdn.com/avatar.png")!))
     }
+
+    func testGitLabAvatarHostsAreAllowedOnlyForTheConfiguredHost() {
+        let gitlab = URL(string: "https://git2.superboss.cc/uploads/-/system/user/avatar/1/a.png")!
+        XCTAssertTrue(AvatarImageCache.isAllowed(gitlab, gitlabHost: "git2.superboss.cc"))
+        XCTAssertFalse(AvatarImageCache.isAllowed(gitlab, gitlabHost: "git.example.com"))
+        XCTAssertFalse(AvatarImageCache.isAllowed(
+            URL(string: "https://git2.superboss.cc.evil.test/avatar.png")!,
+            gitlabHost: "git2.superboss.cc"
+        ))
+        XCTAssertTrue(AvatarImageCache.isAllowed(
+            URL(string: "https://secure.gravatar.com/avatar/abc")!,
+            gitlabHost: "git2.superboss.cc"
+        ))
+    }
 }

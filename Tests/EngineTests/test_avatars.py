@@ -11,7 +11,15 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Engine"))
 import listener_core as core
-from avatars import SenderAvatars, avatar_url, lookup_sender_avatar
+from avatars import (
+    SenderAvatars,
+    avatar_url,
+    gitlab_avatar_url,
+    gitlab_username_hints,
+    lookup_gitlab_avatar,
+    lookup_sender_avatar,
+    resolve_sender_contact,
+)
 
 
 class AvatarTests(unittest.TestCase):
@@ -175,6 +183,102 @@ class AvatarTests(unittest.TestCase):
                 f"https://static-legacy.dingtalk.com/media/{media}_640_640.jpg_128x128.jpg",
             )
             call.assert_not_called()
+
+    def test_gitlab_avatar_urls_stay_on_trusted_hosts(self):
+        host = "git2.superboss.cc"
+        self.assertEqual(
+            gitlab_avatar_url("/uploads/-/system/user/avatar/7/avatar.png", host),
+            "https://git2.superboss.cc/uploads/-/system/user/avatar/7/avatar.png",
+        )
+        self.assertEqual(
+            gitlab_avatar_url("http://git2.superboss.cc/uploads/avatar.png", host),
+            "https://git2.superboss.cc/uploads/avatar.png",
+        )
+        self.assertEqual(
+            gitlab_avatar_url("https://secure.gravatar.com/avatar/abc?s=80", host),
+            "https://secure.gravatar.com/avatar/abc?s=80",
+        )
+        for value in (
+            "https://evil.test/avatar.png",
+            "https://git2.superboss.cc.evil.test/avatar.png",
+            "https://user@git2.superboss.cc/avatar.png",
+            "https://git2.superboss.cc:8443/avatar.png",
+            "file:///tmp/avatar.png",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(gitlab_avatar_url(value, host), "")
+
+    def test_gitlab_identity_prefers_the_employee_id_username(self):
+        contact = core.ContactCandidate(
+            "付家旺", "jixing.fjw", "exact-open-id", "", "极星-付家旺", "极星",
+        )
+        self.assertEqual(gitlab_username_hints(contact), ["jixing", "jixing.fjw"])
+        glab = Mock()
+        def api(endpoint, description, use_leader=False):
+            if "username=jixing" in endpoint:
+                return [{"id": 837, "name": "jixing", "username": "jixing",
+                         "state": "active", "avatar_url": "/uploads/837.png"}]
+            return []
+        glab.api.side_effect = api
+        self.assertEqual(
+            lookup_gitlab_avatar(glab, contact, "git2.superboss.cc"),
+            "https://git2.superboss.cc/uploads/837.png",
+        )
+        self.assertEqual(glab.api.call_args_list[0].args[0], "users?username=jixing&per_page=20")
+
+    def test_resolve_sender_contact_keeps_the_exact_open_id(self):
+        dws = Mock()
+        dws.search_contacts.return_value = [
+            core.ContactCandidate("测试成员", "other-id", "other-open-id", "", "", ""),
+            core.ContactCandidate("测试成员", "jixing.fjw", self.contact.open_dingtalk_id,
+                                  "高级Java开发工程师", "极星-测试成员", "极星"),
+        ]
+        resolved = resolve_sender_contact(dws, self.contact)
+        self.assertEqual(resolved.user_id, "jixing.fjw")
+        self.assertEqual(resolved.flower_name, "极星")
+        dws.search_contacts.assert_called_once_with("测试成员")
+
+    def test_gitlab_avatar_lookup_requires_an_exact_unique_identity(self):
+        glab = Mock()
+        glab.api.return_value = [
+            {"id": 1, "name": "测试成员", "username": "tester", "state": "active",
+             "avatar_url": "/uploads/-/system/user/avatar/1/avatar.png"},
+        ]
+        self.assertEqual(
+            lookup_gitlab_avatar(glab, self.contact, "git2.superboss.cc"),
+            "https://git2.superboss.cc/uploads/-/system/user/avatar/1/avatar.png",
+        )
+        endpoint = glab.api.call_args.args[0]
+        self.assertIn("users?", endpoint)
+        self.assertIn("search=", endpoint)
+
+        glab.api.return_value = [
+            {"id": 1, "name": "测试成员甲", "username": "other", "state": "active",
+             "avatar_url": "https://git2.superboss.cc/uploads/other.png"},
+        ]
+        self.assertEqual(lookup_gitlab_avatar(glab, self.contact, "git2.superboss.cc"), "")
+
+        glab.api.return_value = [
+            {"id": 1, "name": "测试成员", "username": "one", "state": "active",
+             "avatar_url": "https://git2.superboss.cc/uploads/one.png"},
+            {"id": 2, "name": "测试成员", "username": "two", "state": "active",
+             "avatar_url": "https://git2.superboss.cc/uploads/two.png"},
+        ]
+        self.assertEqual(lookup_gitlab_avatar(glab, self.contact, "git2.superboss.cc"), "")
+
+        glab.api.return_value = [
+            {"id": 1, "name": "测试成员", "username": "one", "state": "active",
+             "avatar_url": "https://git2.superboss.cc/uploads/same.png"},
+            {"id": 2, "name": "测试成员", "username": "two", "state": "active",
+             "avatar_url": "https://git2.superboss.cc/uploads/same.png"},
+        ]
+        self.assertEqual(lookup_gitlab_avatar(glab, self.contact, "git2.superboss.cc"), "")
+
+        glab.api.return_value = [
+            {"id": 1, "name": "测试成员", "username": "one", "state": "blocked",
+             "avatar_url": "https://git2.superboss.cc/uploads/one.png"},
+        ]
+        self.assertEqual(lookup_gitlab_avatar(glab, self.contact, "git2.superboss.cc"), "")
 
     def test_avatar_aliases_are_found_inside_nested_sender_objects(self):
         self.assertEqual(

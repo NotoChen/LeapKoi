@@ -20,6 +20,11 @@ class DwsFake:
         self.reads = []
         self.receipts = []
         self.lookups = []
+        self.contact_searches = []
+
+    def search_contacts(self, query):
+        self.contact_searches.append(query)
+        return []
 
     def message_by_id(self, message_id):
         self.lookups.append(message_id)
@@ -174,6 +179,25 @@ class PolicyTests(unittest.TestCase):
             self.assertNotIn("status", update)
         finally:
             release.set()
+
+    def test_gitlab_avatar_is_used_when_dingtalk_has_no_avatar(self):
+        published = threading.Event()
+        def receive(event):
+            self.output.append(event)
+            if event.get("sender_avatar_url"):
+                published.set()
+        self.events.sink = receive
+        url = "https://git2.superboss.cc/uploads/-/system/user/avatar/1/a.png"
+        with patch("runtime.lookup_gitlab_avatar", return_value=url) as gitlab_lookup:
+            runtime = self.runtime()
+            runtime._handle_event(self.event())
+            self.assertTrue(published.wait(2))
+        gitlab_lookup.assert_called_once()
+        self.assertEqual(gitlab_lookup.call_args.args[1].open_dingtalk_id, "sender")
+        self.assertEqual(gitlab_lookup.call_args.args[2], "git2.superboss.cc")
+        self.assertEqual(self.dws.contact_searches, ["测试成员"])
+        update = next(e for e in self.output if e.get("sender_avatar_url"))
+        self.assertEqual(update["sender_avatar_url"], url)
 
     def test_avatar_embedded_in_the_event_avoids_a_second_lookup(self):
         runtime = self.runtime()

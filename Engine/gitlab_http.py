@@ -21,6 +21,10 @@ import listener_core as core
 
 MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 DIRECT_TIMEOUT_LIMIT_SECONDS = 20
+# A merge is not a read: GitLab may spend much longer than a metadata request
+# applying it. Let the write use the configured command budget so large merges
+# can return their result instead of being cut off at the read timeout.
+DIRECT_WRITE_TIMEOUT_LIMIT_SECONDS = 120
 
 
 class _DirectUnavailable(Exception):
@@ -105,8 +109,8 @@ class GitLabHTTPClient(core.GlabClient):
             self.console.debug("已复用 glab 登录凭据启用快速 GitLab API")
             return token
 
-    def _direct_timeout(self) -> float:
-        return float(max(1, min(self.command_timeout, DIRECT_TIMEOUT_LIMIT_SECONDS)))
+    def _direct_timeout(self, limit: int = DIRECT_TIMEOUT_LIMIT_SECONDS) -> float:
+        return float(max(1, min(self.command_timeout, limit)))
 
     def _connection(self) -> http.client.HTTPSConnection:
         connection = getattr(self._connections, "value", None)
@@ -145,22 +149,35 @@ class GitLabHTTPClient(core.GlabClient):
         path: str,
         body: bytes | None,
         headers: Mapping[str, str],
+        timeout: float | None = None,
     ) -> tuple[int, bytes, Mapping[str, str]]:
         connection = self._connection()
-        connection.request(method, path, body=body, headers=dict(headers))
-        response = connection.getresponse()
-        status = int(response.status)
-        raw = response.read(MAX_RESPONSE_BYTES + 1)
-        response_headers = {
-            str(key).lower(): str(value)
-            for key, value in response.getheaders()
-        }
-        if len(raw) > MAX_RESPONSE_BYTES:
-            # Do not reuse a connection with an unconsumed response body.
-            self._drop_connection()
-        if response.will_close:
-            self._drop_connection()
-        return status, raw, response_headers
+        sock = getattr(connection, "sock", None)
+        original_timeout = sock.gettimeout() if sock is not None else None
+        if timeout is not None and sock is not None:
+            sock.settimeout(timeout)
+        try:
+            connection.request(method, path, body=body, headers=dict(headers))
+            response = connection.getresponse()
+            status = int(response.status)
+            raw = response.read(MAX_RESPONSE_BYTES + 1)
+            response_headers = {
+                str(key).lower(): str(value)
+                for key, value in response.getheaders()
+            }
+            if len(raw) > MAX_RESPONSE_BYTES:
+                # Do not reuse a connection with an unconsumed response body.
+                self._drop_connection()
+            if response.will_close:
+                self._drop_connection()
+            return status, raw, response_headers
+        finally:
+            sock = getattr(connection, "sock", None)
+            if timeout is not None and original_timeout is not None and sock is not None:
+                try:
+                    sock.settimeout(original_timeout)
+                except OSError:
+                    self._drop_connection()
 
     def _request_once(
         self,
@@ -170,6 +187,7 @@ class GitLabHTTPClient(core.GlabClient):
         *,
         use_leader: bool,
         fields: Mapping[str, str] | None = None,
+        timeout: float | None = None,
     ) -> tuple[Any, Mapping[str, str]]:
         if self._direct_disabled:
             raise _DirectUnavailable
@@ -190,6 +208,7 @@ class GitLabHTTPClient(core.GlabClient):
                 f"/api/v4/{endpoint.lstrip('/')}",
                 data,
                 headers,
+                timeout=timeout,
             )
         except (ssl.SSLError, ssl.CertificateError) as error:
             self._drop_connection()
@@ -285,6 +304,7 @@ class GitLabHTTPClient(core.GlabClient):
         *,
         use_leader: bool,
         fields: Mapping[str, str] | None = None,
+        timeout: float | None = None,
     ) -> Any:
         def operation() -> Any:
             payload, _headers = self._request_once(
@@ -293,6 +313,7 @@ class GitLabHTTPClient(core.GlabClient):
                 description,
                 use_leader=use_leader,
                 fields=fields,
+                timeout=timeout,
             )
             return payload
 
@@ -367,6 +388,7 @@ class GitLabHTTPClient(core.GlabClient):
                 f"合并 {ref.key}",
                 use_leader=use_leader,
                 fields={"sha": sha},
+                timeout=self._direct_timeout(DIRECT_WRITE_TIMEOUT_LIMIT_SECONDS),
             )
         except _DirectUnavailable:
             return super().merge(ref, sha, use_leader)

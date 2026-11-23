@@ -182,12 +182,14 @@ struct TaskListView: View {
 }
 
 struct TaskRow: View {
+    @EnvironmentObject var model: AppModel
     let task: ApprovalTask
     let selected: Bool
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 9) {
-                SenderAvatar(name: task.sender, url: task.senderAvatarURL, size: 28)
+                SenderAvatar(name: task.sender, url: task.senderAvatarURL, size: 28,
+                             gitlabHost: model.settings.gitlabHost)
                 Text(task.sender).font(.system(size: 13, weight: .semibold))
                     .lineLimit(1)
                 Spacer()
@@ -214,7 +216,8 @@ struct TaskDetailView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 23) {
                 HStack(alignment: .top, spacing: 13) {
-                    SenderAvatar(name: task.sender, url: task.senderAvatarURL, size: 43)
+                    SenderAvatar(name: task.sender, url: task.senderAvatarURL, size: 43,
+                                 gitlabHost: model.settings.gitlabHost)
                     VStack(alignment: .leading, spacing: 6) {
                         Text("\(task.sender) 的审批请求").font(.system(size: 20, weight: .semibold))
                         HStack(spacing: 7) {

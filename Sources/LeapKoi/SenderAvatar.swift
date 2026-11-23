@@ -17,12 +17,20 @@ final class AvatarImageCache {
         images.totalCostLimit = 16 * 1024 * 1024
     }
 
-    static func isAllowed(_ url: URL) -> Bool {
+    static func isAllowed(_ url: URL, gitlabHost: String = "") -> Bool {
         guard url.scheme?.lowercased() == "https",
               let host = url.host?.lowercased(),
               url.user == nil, url.password == nil,
               url.port == nil || url.port == 443 else { return false }
-        return allowedHostSuffixes.contains { host == $0 || host.hasSuffix("." + $0) }
+        if allowedHostSuffixes.contains(where: { host == $0 || host.hasSuffix("." + $0) }) {
+            return true
+        }
+        // GitLab avatars are either uploaded to the configured GitLab host or
+        // served by Gravatar. Both are only allowed when the engine produced
+        // the URL through that host; the host itself is user-configured.
+        let trusted = gitlabHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trusted.isEmpty else { return false }
+        return host == trusted || host == "gravatar.com" || host.hasSuffix(".gravatar.com")
     }
 
     private nonisolated static func thumbnail(from data: Data) -> CGImage? {
@@ -34,8 +42,8 @@ final class AvatarImageCache {
         ] as CFDictionary)
     }
 
-    func image(for url: URL) async -> NSImage? {
-        guard Self.isAllowed(url) else { return nil }
+    func image(for url: URL, gitlabHost: String = "") async -> NSImage? {
+        guard Self.isAllowed(url, gitlabHost: gitlabHost) else { return nil }
         if let image = images.object(forKey: url as NSURL) { return image }
         if let pending = requests[url] { return await pending.value }
         let pending = Task<NSImage?, Never> {
@@ -72,6 +80,7 @@ struct SenderAvatar: View {
     let name: String
     let url: String
     var size: CGFloat = 32
+    var gitlabHost: String = ""
     @State private var image: NSImage?
     @State private var loadedURL = ""
     @Environment(\.colorScheme) private var scheme
@@ -92,10 +101,10 @@ struct SenderAvatar: View {
         .overlay(shape.strokeBorder(Color.primary.opacity(scheme == .dark ? 0.1 : 0.07), lineWidth: 0.5))
         .accessibilityHidden(true)
         .task(id: url) {
-            guard let target = URL(string: url), AvatarImageCache.isAllowed(target) else {
+            guard let target = URL(string: url), AvatarImageCache.isAllowed(target, gitlabHost: gitlabHost) else {
                 image = nil; loadedURL = url; return
             }
-            let result = await AvatarImageCache.shared.image(for: target)
+            let result = await AvatarImageCache.shared.image(for: target, gitlabHost: gitlabHost)
             guard !Task.isCancelled else { return }
             image = result; loadedURL = url
         }

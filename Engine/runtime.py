@@ -9,7 +9,13 @@ import time
 from typing import Any, Callable, Mapping
 
 import listener_core as core
-from avatars import SenderAvatars, avatar_url, lookup_sender_avatar
+from avatars import (
+    SenderAvatars,
+    avatar_url,
+    lookup_gitlab_avatar,
+    lookup_sender_avatar,
+    resolve_sender_contact,
+)
 from lifecycle import startup_decision
 from protocol import Events, EventConsole, EventNotifier
 
@@ -681,7 +687,7 @@ class ApplicationRuntime(core.ListenerRuntime):
         self._accept_lock = threading.Lock()
         self.engine.progress = self.emit_state
         self.avatars = SenderAvatars(
-            lambda contact: lookup_sender_avatar(self.dws, contact),
+            self._lookup_sender_avatar,
             lambda task_id, url: self.events.send("task_update", id=task_id, sender_avatar_url=url),
         )
         self.monitor_stop = threading.Event()
@@ -689,6 +695,27 @@ class ApplicationRuntime(core.ListenerRuntime):
             maxsize=max(1, settings()["queue_capacity"])
         )
         self._mark_read_thread: threading.Thread | None = None
+
+    def _lookup_sender_avatar(self, contact: core.ContactCandidate) -> str:
+        """Resolve a DingTalk avatar, falling back to the same person on GitLab."""
+        try:
+            url = lookup_sender_avatar(self.dws, contact)
+        except Exception as error:
+            self.console.debug(f"读取{contact.name}的钉钉头像失败，尝试 GitLab：{error!r}")
+            url = ""
+        if url:
+            return url
+        glab = getattr(self.engine, "glab", None)
+        if glab is None:
+            return ""
+        try:
+            # The group member record has no employee userId. Resolve it so the
+            # GitLab lookup can use the account name embedded in that id.
+            resolved = resolve_sender_contact(self.dws, contact)
+            return lookup_gitlab_avatar(glab, resolved, self.gitlab_host)
+        except Exception as error:
+            self.console.debug(f"读取{contact.name}的 GitLab 头像失败：{error!r}")
+            return ""
 
     def _ready(self) -> None:
         if self.stop_event.is_set():
