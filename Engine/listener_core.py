@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes
@@ -16,11 +15,9 @@ from pathlib import Path
 import queue
 import re
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
@@ -52,21 +49,6 @@ RECONNECT_DELAYS = (2, 5, 10, 20, 30)
 DWS_BUS_STOP_TIMEOUT_SECONDS = 10
 MAX_DWS_STATUS_LINES = 30
 MAX_NOTIFICATION_LENGTH = 220
-SCRIPT_PATH = Path(__file__).resolve()
-DWS_INSTALL_SCRIPT_URL = (
-    "https://raw.githubusercontent.com/DingTalk-Real-AI/"
-    "dingtalk-workspace-cli/main/scripts/install.sh"
-)
-DWS_OFFICIAL_URL = (
-    "https://github.com/DingTalk-Real-AI/dingtalk-workspace-cli#installation"
-)
-GLAB_OFFICIAL_URL = "https://docs.gitlab.com/cli/"
-GLAB_INSTALL_OPTIONS_URL = (
-    "https://gitlab.com/gitlab-org/cli/-/blob/main/docs/installation_options.md"
-)
-HOMEBREW_OFFICIAL_URL = "https://brew.sh/"
-MINIMUM_PYTHON = (3, 10)
-
 URL_RE = re.compile(r"https?://[^\s<>\"']+")
 PROJECT_COMPONENT_RE = re.compile(r"[A-Za-z0-9_.-]+")
 TRAILING_URL_PUNCTUATION = ").,;:!?]}>,，。；：！？）】》"
@@ -135,6 +117,8 @@ class ScreenLockGuard:
         self._native_session_lock = threading.Lock()
         self._core_graphics: Any = None
         self._core_foundation: Any = None
+        self._screen_locked_key: int | None = None
+        self._boolean_type_id: int | None = None
 
     def _prepare_native_session(self) -> bool:
         with self._native_session_lock:
@@ -170,6 +154,13 @@ class ScreenLockGuard:
                 core_foundation.CFRelease.argtypes = [ctypes.c_void_p]
                 self._core_graphics = core_graphics
                 self._core_foundation = core_foundation
+                # The key string and the CFBoolean type id never change; build
+                # them once instead of allocating/freeing on every lock check
+                # (the monitor calls this once per second for the app's life).
+                self._screen_locked_key = core_foundation.CFStringCreateWithCString(
+                    None, b"CGSSessionScreenIsLocked", 0x08000100
+                )
+                self._boolean_type_id = int(core_foundation.CFBooleanGetTypeID())
                 return True
             except (AttributeError, OSError):
                 self._core_graphics = None
@@ -184,26 +175,19 @@ class ScreenLockGuard:
         session = self._core_graphics.CGSessionCopyCurrentDictionary()
         if not session:
             return None
-        key = self._core_foundation.CFStringCreateWithCString(
-            None,
-            b"CGSSessionScreenIsLocked",
-            0x08000100,
-        )
+        key = self._screen_locked_key
+        boolean_type = self._boolean_type_id
+        if not key or boolean_type is None:
+            self._core_foundation.CFRelease(session)
+            return None
         try:
-            if not key:
-                return None
             value = self._core_foundation.CFDictionaryGetValue(session, key)
             if not value:
                 return False
-            if (
-                self._core_foundation.CFGetTypeID(value)
-                != self._core_foundation.CFBooleanGetTypeID()
-            ):
+            if self._core_foundation.CFGetTypeID(value) != boolean_type:
                 return None
             return bool(self._core_foundation.CFBooleanGetValue(value))
         finally:
-            if key:
-                self._core_foundation.CFRelease(key)
             self._core_foundation.CFRelease(session)
 
     def _read_locked(self) -> bool:
@@ -340,7 +324,13 @@ def command_text(command: Sequence[str]) -> str:
 
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 SENSITIVE_VALUE_RE = re.compile(
-    r"(?i)(?:glpat-|token[=: ]+|password[=: ]+|secret[=: ]+)[^\s,;]+"
+    r"(?i)(?:"
+    r"glpat-|glrt-|gloas-|gldt-|glcbt-|glptt-|glsoat-|glffct-|glft-|"
+    r"private-token\s*[:=]\s*|"
+    r"authorization\s*[:=]\s*(?:bearer\s+)?|"
+    r"bearer\s+|"
+    r"token[=: ]+|password[=: ]+|secret[=: ]+"
+    r")[^\s,;]+"
 )
 
 
@@ -992,19 +982,27 @@ def parse_mr_url(raw_url: str, gitlab_host: str = DEFAULT_GITLAB_HOST) -> MRRef:
         raise AutomationError(f"不是受信任的 GitLab 地址：{candidate}")
 
     parts = [unquote(part) for part in parsed.path.split("/") if part]
-    if len(parts) < 4 or parts[-2] != "merge_requests" or not parts[-1].isdigit():
+    try:
+        marker = parts.index("merge_requests")
+    except ValueError:
+        raise AutomationError(f"合并请求链接不完整：{candidate}") from None
+    if marker + 1 >= len(parts) or not parts[marker + 1].isdigit():
         raise AutomationError(f"合并请求链接不完整：{candidate}")
 
-    project_parts = parts[:-2]
+    project_parts = parts[:marker]
     if project_parts and project_parts[-1] == "-":
         project_parts = project_parts[:-1]
     if len(project_parts) < 2:
         raise AutomationError(f"合并请求项目路径不完整：{candidate}")
     if not all(PROJECT_COMPONENT_RE.fullmatch(part) for part in project_parts):
         raise AutomationError(f"合并请求项目路径包含不支持的字符：{candidate}")
+    # GitLab appends subroutes such as /diffs, /commits or /pipelines when a
+    # link is copied from a tab. The MR identity is the iid, not the tab.
+    if not all(PROJECT_COMPONENT_RE.fullmatch(part) for part in parts[marker + 2:]):
+        raise AutomationError(f"合并请求链接包含不支持的路径：{candidate}")
 
     project_path = "/".join(project_parts)
-    iid = int(parts[-1])
+    iid = int(parts[marker + 1])
     return MRRef(
         project_path=project_path,
         iid=iid,
@@ -1038,7 +1036,11 @@ def extract_mr_refs(
             try:
                 ref = parse_mr_url(candidate, gitlab_host)
             except AutomationError as error:
-                errors.append(str(error))
+                # A commit, issue or pipeline link must not fail a message that
+                # also contains valid MR links. Only malformed MR-looking
+                # links are treated as errors for the whole message.
+                if "merge_requests" in parsed.path:
+                    errors.append(str(error))
                 continue
             if ref.key not in seen:
                 seen.add(ref.key)
@@ -2232,6 +2234,11 @@ class ApprovalEngine:
                     or approvals.user_has_approved
                 )
                 if actor_has_approved:
+                    # The approve request failed, but GitLab confirms our
+                    # approval exists. Count it as this run's write instead of
+                    # reporting a merge that was never attributed.
+                    approvals.actor_wrote = True
+                    approvals.approved_by.setdefault(plan.actor.user_id, plan.actor.name)
                     return approvals
                 raise
             # A successful approve request is the write acknowledgement. The
@@ -2753,211 +2760,6 @@ class ListenerRuntime:
                 subtitle=f"发送人：{task.sender_name}",
             )
 
-    def _handle_event(self, event: Mapping[str, Any]) -> None:
-        matched, reason = event_matches(
-            event,
-            self.allowed_senders,
-            self.approval_group.open_conversation_id,
-        )
-        if not matched:
-            self.console.debug(f"忽略消息：{reason}")
-            return
-        try:
-            key = event_key(event)
-        except AutomationError as error:
-            self.console.error(str(error))
-            return
-        if self.recent_messages.contains(key):
-            self.console.debug("忽略当前进程内重复投递的消息")
-            return
-
-        sender_id = str(event.get("sender_open_dingtalk_id") or "")
-        sender = self.allowed_senders[sender_id]
-        sender_name = sender.name
-        message_id = str(event["message_id"])
-        conversation_id = str(event["conversation_id"])
-        content = str(event["content"])
-
-        self.console.received(f"收到 {sender_name} 的代码审批消息")
-        locked_at_receive = self.screen_lock.is_locked_or_unknown()
-
-        direct_refs: tuple[MRRef, ...] | None = None
-        try:
-            direct_refs = extract_mr_refs(content, self.gitlab_host, self.max_urls)
-        except AutomationError:
-            pass
-
-        message_detail: Mapping[str, Any] | None = None
-        detail_error: AutomationError | None = None
-        if direct_refs is None:
-            try:
-                message_detail = self.dws.message_by_id(message_id)
-            except AutomationError as error:
-                detail_error = error
-                self.console.warning("无法读取当前消息的引用内容，将继续按消息正文判断")
-                self.console.debug(error.detail or str(error))
-
-        try:
-            refs, used_quote = extract_mr_refs_from_message(
-                content,
-                message_detail,
-                self.gitlab_host,
-                self.max_urls,
-            )
-        except AutomationError as error:
-            if detail_error is not None:
-                error = AutomationError(
-                    f"{error}；补查引用内容失败：{detail_error}",
-                    detail_error.detail or str(detail_error),
-                )
-            self.console.error(str(error))
-            self.notifier.send(
-                "代码审批请求无效",
-                str(error),
-                subtitle=f"发送人：{sender_name}",
-            )
-            return
-
-        if used_quote:
-            self.console.info("已从引用消息上下文中读取并提取 MR 链接")
-        self.console.info(
-            f"消息包含 {len(refs)} 个 MR："
-            + "、".join(ref.key for ref in refs)
-        )
-
-        if not self._reserve(refs):
-            self.console.warning("消息中包含当前正在处理的 MR，本次不重复排队")
-            self.notifier.send(
-                "代码审批请求已跳过",
-                "消息中包含正在处理的 MR，未重复执行",
-                subtitle=f"发送人：{sender_name}",
-            )
-            return
-
-        task = MessageTask(
-            event_key=key,
-            message_id=message_id,
-            conversation_id=conversation_id,
-            sender_name=sender_name,
-            refs=refs,
-        )
-        try:
-            self.tasks.put_nowait(task)
-        except queue.Full:
-            self._release(refs)
-            self.recent_messages.forget(key)
-            self.console.error("审批队列已满，本条消息未执行")
-            self.notifier.send(
-                "代码审批队列已满",
-                "本条审批请求未执行，请稍后重新发送",
-                subtitle=f"发送人：{sender_name}",
-            )
-            return
-        self.recent_messages.add_if_new(key)
-        waiting = self.tasks.qsize()
-        if locked_at_receive:
-            self.console.warning("电脑当前已锁屏，本条审批消息已暂存，解锁后继续处理")
-        if waiting > 1:
-            self.console.info(f"审批请求已进入队列，当前等待数量 {waiting}")
-
-    def _worker(self) -> None:
-        while True:
-            task = self.tasks.get()
-            if task is None:
-                self.tasks.task_done()
-                return
-            try:
-                if self.stop_event.is_set():
-                    self.console.warning(
-                        f"监听正在停止，未开始处理 {task.sender_name} 的排队请求"
-                    )
-                    continue
-                self._worker_active.set()
-                if not self.screen_lock.wait_until_unlocked(
-                    self.stop_event,
-                    "处理审批消息",
-                ):
-                    continue
-                self._mark_read(task)
-                if not self.screen_lock.wait_until_unlocked(
-                    self.stop_event,
-                    "继续处理审批消息",
-                ):
-                    continue
-                self.notifier.send(
-                    "收到代码审批请求",
-                    f"收到 {len(task.refs)} 个 MR，开始处理",
-                    subtitle=f"发送人：{task.sender_name}",
-                )
-                self.engine.process(task)
-            except ProcessingStopped as error:
-                self.console.warning(str(error))
-            except AutomationError as error:
-                self.console.error(f"审批处理失败：{error}")
-                self.console.debug(error.detail)
-                self.notifier.send(
-                    "代码审批处理失败",
-                    str(error),
-                    subtitle=f"发送人：{task.sender_name}",
-                )
-            except Exception as error:
-                self.console.error("审批处理发生未预期异常")
-                self.console.debug(repr(error))
-                self.notifier.send(
-                    "代码审批处理异常",
-                    "发生未预期异常，未点击“收到”",
-                    subtitle=f"发送人：{task.sender_name}",
-                )
-            finally:
-                self._worker_active.clear()
-                self._release(task.refs)
-                self.tasks.task_done()
-
-    def _relay_dws_status(
-        self,
-        stream: Any,
-        ready_event: threading.Event,
-        status_lines: list[str],
-    ) -> None:
-        for line in stream:
-            status = line.strip()
-            if not status:
-                continue
-            status_lines.append(status)
-            if len(status_lines) > MAX_DWS_STATUS_LINES:
-                del status_lines[:-MAX_DWS_STATUS_LINES]
-            if status.startswith("[event] ready"):
-                ready_event.set()
-                self._ready_count += 1
-                if self._ready_count == 1:
-                    self.console.ready(
-                        f"钉钉监听已就绪，等待{self.sender_group.title}群成员"
-                        f"（不含本人）在{self.approval_group.title}群中 @你"
-                    )
-                    self.notifier.send(
-                        "代码审批监听已启动",
-                        f"正在等待{self.sender_group.title}群成员（不含本人）"
-                        f"在{self.approval_group.title}群中 @你",
-                    )
-                else:
-                    self.console.ready("钉钉长连接已恢复")
-                    self.notifier.send(
-                        "代码审批监听已恢复",
-                        "钉钉长连接已经重新建立",
-                    )
-                continue
-            if status.startswith("[event] bus") and "state=connected" in status:
-                self.console.debug("钉钉事件总线已连接")
-                continue
-            if status.startswith("[event] exited"):
-                self.console.debug("钉钉事件消费进程已退出")
-                continue
-            lowered = status.lower()
-            if any(word in lowered for word in ("error", "failed", "fatal")):
-                self.console.debug(status)
-            else:
-                self.console.debug(status)
-
     def _recover_stale_bus_before_listen(self) -> None:
         """Remove an idle bus only when DWS itself confirms it is safe."""
         try:
@@ -2969,216 +2771,6 @@ class ListenerRuntime:
             self.console.success(message)
         else:
             self.console.debug(message)
-
-    def run(self) -> int:
-        self.screen_lock.is_locked_or_unknown()
-        self._recover_stale_bus_before_listen()
-        worker = threading.Thread(
-            target=self._worker,
-            name="approval-worker",
-            daemon=False,
-        )
-        worker.start()
-        reconnect_index = 0
-
-        try:
-            while not self.stop_event.is_set():
-                ready_event = threading.Event()
-                status_lines: list[str] = []
-                self.console.info("正在建立钉钉 @我 消息长连接")
-                try:
-                    process = subprocess.Popen(
-                        self.dws.consume_command(),
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        bufsize=1,
-                    )
-                except OSError as error:
-                    self.console.error(f"无法启动钉钉监听：{error}")
-                    process = None
-
-                if process is not None:
-                    with self._process_lock:
-                        self._dws_process = process
-                    assert process.stdout is not None
-                    assert process.stderr is not None
-                    status_thread = threading.Thread(
-                        target=self._relay_dws_status,
-                        args=(process.stderr, ready_event, status_lines),
-                        name="dws-status",
-                        daemon=True,
-                    )
-                    status_thread.start()
-                    for line in process.stdout:
-                        if self.stop_event.is_set():
-                            break
-                        stripped = line.strip()
-                        if not stripped:
-                            continue
-                        try:
-                            payload = json.loads(stripped)
-                        except json.JSONDecodeError:
-                            self.console.debug(f"忽略无法识别的钉钉事件：{stripped}")
-                            continue
-                        if isinstance(payload, dict):
-                            self._handle_event(payload)
-
-                    returncode = process.wait()
-                    status_thread.join(timeout=2)
-                    with self._process_lock:
-                        self._dws_process = None
-                    if self.stop_event.is_set():
-                        break
-                    if ready_event.is_set():
-                        reconnect_index = 0
-                    failure_detail = "\n".join(status_lines)
-                    reason, stale_bus, retryable = dws_listener_error_reason(
-                        failure_detail,
-                        returncode,
-                    )
-                    if stale_bus:
-                        self.console.warning(f"钉钉监听无法启动：{reason}，正在安全恢复")
-                        recovered, recovery_message = self.dws.recover_stale_event_bus()
-                        if recovered:
-                            self.console.success(recovery_message)
-                            reconnect_index = 0
-                        else:
-                            self.console.error(f"DWS 事件总线自动恢复失败：{recovery_message}")
-                            self.notifier.send(
-                                "代码审批监听已停止",
-                                f"DWS 事件总线恢复失败：{recovery_message}",
-                            )
-                            self.stop_event.set()
-                    else:
-                        if retryable:
-                            self.console.warning(f"钉钉监听已断开：{reason}，准备自动重连")
-                        else:
-                            self.console.error(f"钉钉监听已停止：{reason}，不会盲目重试")
-                            self.notifier.send("代码审批监听已停止", reason)
-                            self.stop_event.set()
-                    self.console.debug(failure_detail)
-                    if self.stop_event.is_set():
-                        break
-                else:
-                    returncode = 1
-
-                delay = self.reconnect_delays[min(reconnect_index, len(self.reconnect_delays) - 1)]
-                reconnect_index += 1
-                self.console.info(f"{delay} 秒后重新连接钉钉")
-                if self.stop_event.wait(delay):
-                    break
-        finally:
-            with self._process_lock:
-                process = self._dws_process
-            if process is not None and process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
-            if self._worker_active.is_set() or not self.tasks.empty():
-                self.console.info("等待当前审批操作安全结束")
-            self.tasks.put(None)
-            worker.join(timeout=10)
-            if worker.is_alive():
-                self.console.error("审批工作线程未能及时结束，可能仍有外部命令未响应")
-            self.console.success("代码审批监听已停止")
-        return 0
-
-
-def find_running_instances() -> list[tuple[int, str, str]]:
-    try:
-        completed = subprocess.run(
-            ["ps", "-axo", "pid=,etime=,command="],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return []
-
-    result: list[tuple[int, str, str]] = []
-    script_text = str(SCRIPT_PATH)
-    for line in (completed.stdout or "").splitlines():
-        parts = line.strip().split(None, 2)
-        if len(parts) != 3:
-            continue
-        try:
-            pid = int(parts[0])
-        except ValueError:
-            continue
-        if pid == os.getpid():
-            continue
-        elapsed, command = parts[1], parts[2]
-        try:
-            command_parts = shlex.split(command)
-        except ValueError:
-            command_parts = command.split()
-        if not command_parts:
-            continue
-        executable_name = Path(command_parts[0]).name.lower()
-        script_is_argument = any(
-            argument == script_text or Path(argument).name == SCRIPT_PATH.name
-            for argument in command_parts[1:]
-        )
-        is_python_process = executable_name.startswith("python")
-        if (
-            script_is_argument
-            and is_python_process
-            and "--check" not in command_parts
-            and "--status" not in command_parts
-            and "--stop" not in command_parts
-        ):
-            result.append((pid, elapsed, command))
-    return result
-
-
-def acquire_single_instance_lock() -> Any:
-    handle = SCRIPT_PATH.open("rb")
-    try:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError as error:
-        handle.close()
-        raise AutomationError("代码审批监听已经在运行") from error
-    return handle
-
-
-@dataclass(frozen=True)
-class DependencyPaths:
-    dws: str
-    glab: str
-
-
-def confirm_action(question: str) -> bool:
-    if not sys.stdin.isatty():
-        return False
-    try:
-        answer = input(f"{question} [y/N] ").strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        return False
-    return answer in {"y", "yes"}
-
-
-def run_setup_command(
-    command: Sequence[str],
-    *,
-    console: Console,
-    description: str,
-) -> None:
-    console.info(f"执行：{command_text(command)}")
-    try:
-        completed = subprocess.run(list(command), check=False)
-    except OSError as error:
-        raise AutomationError(f"{description}无法启动：{error}") from error
-    if completed.returncode != 0:
-        raise AutomationError(f"{description}失败（退出码 {completed.returncode}）")
-
 
 def tool_version(executable: str, tool_name: str) -> str:
     try:
@@ -3218,103 +2810,6 @@ def tool_version(executable: str, tool_name: str) -> str:
     return lines[0] if lines else "版本未知"
 
 
-def install_dws(console: Console) -> None:
-    curl_path = shutil.which("curl")
-    shell_path = shutil.which("sh") or "/bin/sh"
-    if not curl_path or not Path(shell_path).exists():
-        raise AutomationError(
-            "无法运行 DWS 官方安装器：系统缺少 curl 或 sh；"
-            f"请参考 {DWS_OFFICIAL_URL}"
-        )
-    file_descriptor, temporary_name = tempfile.mkstemp(
-        prefix="dws-official-installer-",
-        suffix=".sh",
-    )
-    os.close(file_descriptor)
-    temporary_path = Path(temporary_name)
-    try:
-        run_setup_command(
-            [curl_path, "-fsSL", DWS_INSTALL_SCRIPT_URL, "-o", str(temporary_path)],
-            console=console,
-            description="下载 DWS 官方安装器",
-        )
-        run_setup_command(
-            [shell_path, str(temporary_path)],
-            console=console,
-            description="安装 DWS",
-        )
-    finally:
-        temporary_path.unlink(missing_ok=True)
-
-
-def locate_dws() -> str | None:
-    executable = shutil.which("dws")
-    if executable:
-        return executable
-    standard_path = Path.home() / ".local" / "bin" / "dws"
-    if standard_path.is_file() and os.access(standard_path, os.X_OK):
-        return str(standard_path)
-    return None
-
-
-def ensure_dependencies(console: Console, allow_setup: bool) -> DependencyPaths:
-    if sys.version_info < MINIMUM_PYTHON:
-        required = ".".join(str(part) for part in MINIMUM_PYTHON)
-        current = f"{sys.version_info.major}.{sys.version_info.minor}"
-        raise AutomationError(f"需要 Python {required} 或更高版本，当前为 {current}")
-    console.success(
-        f"Python 检查通过：{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
-    )
-
-    dws_path = locate_dws()
-    if not dws_path:
-        console.warning("未检测到 DWS")
-        console.info(
-            "DWS 官方安装命令："
-            f"curl -fsSL {DWS_INSTALL_SCRIPT_URL} | sh"
-        )
-        console.info(f"DWS 官方说明：{DWS_OFFICIAL_URL}")
-        if not allow_setup or not confirm_action("是否下载并运行 DWS 官方安装器？"):
-            raise AutomationError("DWS 尚未安装，完成官方安装后请重新运行脚本")
-        install_dws(console)
-        dws_path = locate_dws()
-        if not dws_path:
-            raise AutomationError(
-                "DWS 安装器已结束，但当前 PATH 中仍找不到 dws；"
-                "请按安装器提示配置 PATH 后重新运行"
-            )
-    dws_version = tool_version(dws_path, "DWS")
-    console.success(f"DWS 检查通过：{dws_version}（{dws_path}）")
-
-    glab_path = shutil.which("glab")
-    if not glab_path:
-        console.warning("未检测到 GitLab CLI（glab）")
-        brew_path = shutil.which("brew")
-        if not brew_path:
-            console.info("GitLab 官方支持的 macOS 安装方式需要 Homebrew")
-            console.info(f"Homebrew 官方网站：{HOMEBREW_OFFICIAL_URL}")
-            console.info(f"GitLab CLI 官方安装说明：{GLAB_INSTALL_OPTIONS_URL}")
-            raise AutomationError(
-                "glab 尚未安装，且当前没有 Homebrew；"
-                "本脚本不会自动安装 Homebrew"
-            )
-        console.info("GitLab 官方安装命令：brew install glab")
-        console.info(f"GitLab CLI 官方说明：{GLAB_OFFICIAL_URL}")
-        if not allow_setup or not confirm_action("是否通过 Homebrew 安装 glab？"):
-            raise AutomationError("glab 尚未安装，完成官方安装后请重新运行脚本")
-        run_setup_command(
-            [brew_path, "install", "glab"],
-            console=console,
-            description="安装 glab",
-        )
-        glab_path = shutil.which("glab")
-        if not glab_path:
-            raise AutomationError("glab 安装完成，但当前 PATH 中仍找不到 glab")
-    glab_version = tool_version(glab_path, "glab")
-    console.success(f"glab 检查通过：{glab_version}（{glab_path}）")
-    return DependencyPaths(dws=dws_path, glab=glab_path)
-
-
 def ensure_dws_authentication(
     dws: DwsClient,
     *,
@@ -3330,19 +2825,9 @@ def ensure_dws_authentication(
     token_valid = payload.get("token_valid") is True
     if not authenticated or not token_valid:
         console.warning("DWS 尚未登录，或当前登录状态已经失效")
-        console.info("DWS 官方登录命令：dws auth login --recommend")
-        if not allow_setup or not confirm_action("是否启动 DWS 官方 OAuth 登录？"):
-            raise AutomationError("DWS 登录不可用，请完成登录后重新运行脚本")
-        run_setup_command(
-            dws.login_command(),
-            console=console,
-            description="登录 DWS",
-        )
-        payload = dws.auth_status()
-        authenticated = payload.get("authenticated") is True
-        token_valid = payload.get("token_valid") is True
-        if not authenticated or not token_valid:
-            raise AutomationError("DWS 登录完成后仍未通过认证检查")
+        # The desktop app runs its own PTY login through Controller.login, so
+        # this preflight only reports status instead of prompting a terminal.
+        raise AutomationError("钉钉未登录或登录已失效，请在连接与账号中登录后重试")
 
     corp_id = str(payload.get("corp_id") or "").strip()
     user_id = str(payload.get("user_id") or "").strip()
@@ -3355,384 +2840,3 @@ def ensure_dws_authentication(
         f"{payload.get('user_name') or user_id}"
     )
     return payload
-
-
-def ensure_glab_authentication(
-    glab: GlabClient,
-    *,
-    console: Console,
-    allow_setup: bool,
-) -> Identity:
-    try:
-        identity = glab.identity(use_leader=False)
-    except AutomationError as error:
-        console.warning(f"公司 GitLab 登录检查失败：{error}")
-        console.info(
-            f"GitLab 官方登录命令：glab auth login --hostname {glab.hostname}"
-        )
-        injected_token = any(
-            os.environ.get(name, "").strip()
-            for name in ("GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN")
-        )
-        if injected_token:
-            raise AutomationError(
-                "当前环境变量中的 GitLab Token 会覆盖 glab 登录状态；"
-                "请先移除或更新失效的 Token"
-            ) from error
-        if not allow_setup or not confirm_action("是否启动 glab 官方登录流程？"):
-            raise AutomationError("公司 GitLab 尚未登录，请完成登录后重新运行脚本") from error
-        run_setup_command(
-            [
-                glab.executable,
-                "auth",
-                "login",
-                "--hostname",
-                glab.hostname,
-            ],
-            console=console,
-            description="登录公司 GitLab",
-        )
-        identity = glab.identity(use_leader=False)
-    console.success(
-        f"GitLab 登录检查通过：{identity.name}（{identity.username}）@{glab.hostname}"
-    )
-    return identity
-
-
-@dataclass
-class Environment:
-    console: Console
-    notifier: Notifier
-    dws: DwsClient
-    glab: GlabClient
-    primary_identity: Identity
-    leader_identity: Identity | None
-    approval_group: GroupCandidate
-    sender_group: GroupCandidate
-    self_contact: ContactCandidate
-    allowed_senders: dict[str, ContactCandidate]
-
-
-def check_environment(
-    console: Console,
-    notifications: bool,
-    *,
-    profile: str | None,
-    approval_group_name: str,
-    sender_group_name: str,
-    gitlab_host: str,
-    allow_setup: bool,
-) -> Environment:
-    dependencies = ensure_dependencies(console, allow_setup)
-    notifier = Notifier(notifications, console)
-    dws = DwsClient(dependencies.dws, console, profile)
-    ensure_dws_authentication(dws, console=console, allow_setup=allow_setup)
-    glab = GlabClient(dependencies.glab, console, gitlab_host)
-
-    dws.validate_consume()
-    approval_group = dws.resolve_group(approval_group_name)
-    sender_group, self_contact, allowed_senders = dws.resolve_group_senders(
-        sender_group_name
-    )
-    glab.validate_capabilities()
-    primary_identity = ensure_glab_authentication(
-        glab,
-        console=console,
-        allow_setup=allow_setup,
-    )
-    leader_identity: Identity | None = None
-    if glab.leader_token:
-        if glab.uses_legacy_fallback_token:
-            console.warning(
-                "检测到旧变量 GITLAB_LEADER_TOKEN，当前继续兼容；"
-                "后续建议改用 GITLAB_FALLBACK_TOKEN"
-            )
-        leader_identity = glab.identity(use_leader=True)
-        if primary_identity.user_id == leader_identity.user_id:
-            raise AutomationError("当前账号与备用审批账号指向同一个 GitLab 用户")
-        console.success(
-            "备用审批账号检查通过："
-            f"{leader_identity.name}（{leader_identity.username}）"
-        )
-    else:
-        console.info(
-            "未配置可选的 GITLAB_FALLBACK_TOKEN；普通 MR 不受影响，"
-            "自己创建的 MR 将跳过"
-        )
-
-    console.success(
-        "启动检查通过："
-        f"DWS profile={dws.profile}，GitLab={gitlab_host}，"
-        f"当前账号={primary_identity.name}"
-    )
-    console.success(
-        f"审批消息来源：群聊 {approval_group.title}；"
-        f"已动态解析会话 ID"
-    )
-    console.success(
-        f"允许发送人来源：群聊 {sender_group.title}，"
-        f"成员 {sender_group.member_count or len(allowed_senders) + 1} 人，"
-        f"已排除本人 {self_contact.name}；当前纳入 {len(allowed_senders)} 人"
-    )
-    console.success(
-        "当前群成员："
-        + "、".join(
-            candidate.description for candidate in allowed_senders.values()
-        )
-    )
-    return Environment(
-        console=console,
-        notifier=notifier,
-        dws=dws,
-        glab=glab,
-        primary_identity=primary_identity,
-        leader_identity=leader_identity,
-        approval_group=approval_group,
-        sender_group=sender_group,
-        self_contact=self_contact,
-        allowed_senders=allowed_senders,
-    )
-
-
-def print_status(console: Console, profile: str | None) -> int:
-    instances = find_running_instances()
-    if not instances:
-        console.warning("代码审批监听当前没有运行")
-    else:
-        for pid, elapsed, _command in instances:
-            console.ready(f"代码审批监听正在运行：PID={pid}，已运行={elapsed}")
-
-    screen_lock = ScreenLockGuard(console)
-    if screen_lock.is_locked_or_unknown():
-        console.warning("电脑当前处于锁屏状态，审批任务会暂停到解锁后继续")
-    else:
-        console.ready("电脑当前已解锁，审批任务可以正常处理")
-
-    dws_path = shutil.which("dws")
-    if not dws_path:
-        console.warning("找不到 dws，无法查询钉钉连接状态")
-        return 0 if instances else 1
-    try:
-        dws = DwsClient(dws_path, console, profile)
-        payload = dws.status()
-        raw_bus = payload.get("bus") if isinstance(payload, dict) else None
-        live = raw_bus.get("live") if isinstance(raw_bus, dict) else {}
-        source_state = (
-            live.get("source_state") if isinstance(live, dict) else None
-        )
-        source_state = (
-            source_state.get("state") if isinstance(source_state, dict) else None
-        )
-        consumers = DwsClient._event_bus_consumers(payload)
-        subscriptions = DwsClient._event_bus_subscriptions(payload)
-        consumer_count = len(consumers) if consumers is not None else None
-        subscription_count = (
-            len(subscriptions) if subscriptions is not None else None
-        )
-        if source_state == "connected":
-            if consumer_count is None:
-                console.warning("钉钉事件总线已连接，但无法确认活跃消费者数量")
-            elif consumer_count == 0:
-                console.warning("钉钉事件总线已连接，但当前没有活跃消费者")
-            else:
-                detail = f"钉钉事件总线已连接，消费者数量={consumer_count}"
-                if subscription_count is not None:
-                    detail += f"，订阅列表数量={subscription_count}"
-                console.ready(detail)
-        elif isinstance(payload, dict):
-            bus = raw_bus if isinstance(raw_bus, dict) else {}
-            entry = bus.get("entry") if isinstance(bus.get("entry"), dict) else {}
-            if entry.get("state") != "running":
-                console.warning("钉钉事件总线当前未运行")
-            elif consumer_count is None:
-                console.warning("钉钉事件总线正在运行，但无法确认活跃消费者数量")
-            elif consumer_count == 0:
-                console.warning("钉钉事件总线正在运行，但当前没有活跃消费者")
-            elif subscription_count is None:
-                console.ready(f"钉钉事件总线正在运行，消费者数量={consumer_count}")
-            else:
-                console.ready(
-                    f"钉钉事件总线正在运行，消费者数量={consumer_count}，"
-                    f"订阅列表数量={subscription_count}"
-                )
-        else:
-            console.warning("钉钉事件总线状态格式异常")
-    except AutomationError as error:
-        console.warning(f"无法查询钉钉连接状态：{error}")
-        console.debug(error.detail)
-    return 0 if instances else 1
-
-
-def stop_running(console: Console) -> int:
-    instances = find_running_instances()
-    if not instances:
-        console.warning("代码审批监听当前没有运行")
-        return 0
-    for pid, _elapsed, _command in instances:
-        try:
-            os.kill(pid, signal.SIGTERM)
-            console.info(f"已向监听进程 PID={pid} 发送停止指令")
-        except ProcessLookupError:
-            continue
-        except PermissionError as error:
-            raise AutomationError(f"没有权限停止进程 PID={pid}") from error
-
-    deadline = time.monotonic() + 15
-    remaining = {pid for pid, _elapsed, _command in instances}
-    while remaining and time.monotonic() < deadline:
-        for pid in list(remaining):
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                remaining.discard(pid)
-        if remaining:
-            time.sleep(0.5)
-    if remaining:
-        console.warning(
-            "部分监听进程仍在安全结束当前操作："
-            + "、".join(str(pid) for pid in sorted(remaining))
-        )
-        return 1
-    console.success("代码审批监听已停止")
-    return 0
-
-
-class ChineseArgumentParser(argparse.ArgumentParser):
-    def error(self, message: str) -> None:
-        self.print_usage(sys.stderr)
-        self.exit(2, f"参数错误：{message}\n")
-
-
-def nonempty_argument(value: str) -> str:
-    normalized = value.strip()
-    if not normalized:
-        raise argparse.ArgumentTypeError("参数值不能为空")
-    return normalized
-
-
-def gitlab_hostname_argument(value: str) -> str:
-    try:
-        return normalize_gitlab_hostname(value)
-    except ValueError as error:
-        raise argparse.ArgumentTypeError("GitLab 主机名格式不正确")
-
-
-def parse_args(argv: Sequence[str]) -> argparse.Namespace:
-    parser = ChineseArgumentParser(
-        description="监听钉钉代码审批消息并自动审批、合并。默认直接前台运行。",
-        usage=(
-            "%(prog)s [--check | --status | --stop] "
-            "[--profile PROFILE] [--approval-group 群名] "
-            "[--sender-group 群名] [--gitlab-host 主机名] "
-            "[--debug] [--no-notification]"
-        ),
-        add_help=False,
-    )
-    parser._positionals.title = "位置参数"
-    parser._optionals.title = "可选参数"
-    actions = parser.add_mutually_exclusive_group()
-    parser.add_argument("-h", "--help", action="help", help="显示帮助后退出")
-    actions.add_argument("--check", action="store_true", help="检查依赖和账号后退出")
-    actions.add_argument("--status", action="store_true", help="查看监听运行状态")
-    actions.add_argument("--stop", action="store_true", help="优雅停止正在运行的监听")
-    parser.add_argument("--debug", action="store_true", help="显示底层调试信息")
-    parser.add_argument(
-        "--profile",
-        type=nonempty_argument,
-        help="指定 DWS profile；默认使用当前登录账号",
-    )
-    parser.add_argument(
-        "--approval-group",
-        type=nonempty_argument,
-        default=DEFAULT_APPROVAL_GROUP_NAME,
-        help=f"接收审批请求的群名（默认：{DEFAULT_APPROVAL_GROUP_NAME}）",
-    )
-    parser.add_argument(
-        "--sender-group",
-        type=nonempty_argument,
-        default=DEFAULT_SENDER_GROUP_NAME,
-        help=f"允许发送人的来源群名（默认：{DEFAULT_SENDER_GROUP_NAME}）",
-    )
-    parser.add_argument(
-        "--gitlab-host",
-        type=gitlab_hostname_argument,
-        default=DEFAULT_GITLAB_HOST,
-        help=f"公司 GitLab 主机名（默认：{DEFAULT_GITLAB_HOST}）",
-    )
-    parser.add_argument(
-        "--no-notification",
-        action="store_true",
-        help="关闭 macOS 系统通知",
-    )
-    return parser.parse_args(argv)
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    args = parse_args(argv or sys.argv[1:])
-    console = Console(debug_enabled=args.debug)
-    try:
-        if args.status:
-            return print_status(console, args.profile)
-        if args.stop:
-            return stop_running(console)
-
-        environment = check_environment(
-            console,
-            notifications=not args.no_notification,
-            profile=args.profile,
-            approval_group_name=args.approval_group,
-            sender_group_name=args.sender_group,
-            gitlab_host=args.gitlab_host,
-            allow_setup=not args.check,
-        )
-        if args.check:
-            return 0
-
-        lock_handle = acquire_single_instance_lock()
-        _ = lock_handle
-        screen_lock = ScreenLockGuard(console)
-        stop_event = threading.Event()
-        engine = ApprovalEngine(
-            glab=environment.glab,
-            dws=environment.dws,
-            primary_identity=environment.primary_identity,
-            leader_identity=environment.leader_identity,
-            console=console,
-            notifier=environment.notifier,
-            screen_lock=screen_lock,
-            stop_event=stop_event,
-        )
-        runtime = ListenerRuntime(
-            dws=environment.dws,
-            engine=engine,
-            console=console,
-            notifier=environment.notifier,
-            allowed_senders=environment.allowed_senders,
-            approval_group=environment.approval_group,
-            sender_group=environment.sender_group,
-            gitlab_host=environment.glab.hostname,
-            screen_lock=screen_lock,
-            stop_event=stop_event,
-        )
-
-        def signal_handler(signum: int, _frame: Any) -> None:
-            runtime.request_stop(signum)
-
-        previous_int = signal.signal(signal.SIGINT, signal_handler)
-        previous_term = signal.signal(signal.SIGTERM, signal_handler)
-        try:
-            return runtime.run()
-        finally:
-            signal.signal(signal.SIGINT, previous_int)
-            signal.signal(signal.SIGTERM, previous_term)
-    except AutomationError as error:
-        console.error(str(error))
-        console.debug(error.detail)
-        return 1
-    except KeyboardInterrupt:
-        console.info("已停止")
-        return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

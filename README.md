@@ -3,9 +3,9 @@
 [![macOS CI](https://github.com/NotoChen/LeapKoi/actions/workflows/macos.yml/badge.svg)](https://github.com/NotoChen/LeapKoi/actions/workflows/macos.yml)
 [![Latest release](https://img.shields.io/github/v/release/NotoChen/LeapKoi)](https://github.com/NotoChen/LeapKoi/releases/latest)
 
-原生 macOS 钉钉与 GitLab 审批助手。常驻菜单栏，自动接收审批请求，展示每个 MR 的审批、合并结果及发送人头像。SwiftUI + AppKit 提供透明磨砂界面，macOS 26 及以上使用系统 Liquid Glass。「跃鲤」取鲤鱼跃龙门之意：每一条待审批的 MR 都应当越过门槛，抵达合并。
+原生 macOS 钉钉与 GitLab 审批助手。常驻菜单栏，自动接收审批请求，展示每个 MR 的审批、合并结果及发送人头像。界面以暖砂纸为底，用一个靛蓝主色组织操作，朱砂、琥珀与薄荷只用于异常、等待和完成状态，把「检查、审批、合并、回执」整理成一条清晰的数据流；工作台只呈现请求、阶段和 MR 明细，不播放装饰动画。
 
-![跃鲤深色工作台，所有请求均为模拟数据](docs/previews/workspace-dark.png)
+![跃鲤深色数据面板，所有请求均为模拟数据](docs/previews/workspace-dark.png)
 
 ## 下载与安装
 
@@ -22,9 +22,9 @@
 
 默认启动后只显示菜单栏图标，不弹出工作台，也不在 Dock 常驻。从菜单栏打开设置，完成以下配置：
 
-1. 在「连接与账号」中登录钉钉与 GitLab。已有 DWS/glab 登录状态可直接复用。
-2. 在「消息来源」中查询并选择审批请求群和人员来源群，确认 GitLab 地址。
-3. 根据需要设置锁屏、暂停、排队、回执和通知策略，然后开始监听。
+1. 在「连接」中登录钉钉与 GitLab。已有 DWS/glab 登录状态可直接复用。
+2. 继续在「连接」中查询并选择审批请求群和人员来源群，确认 GitLab 地址。
+3. 在「执行」设置锁屏、暂停与排队，在「回执」「应用」设置回执和通知，然后开始监听。
 
 应用默认自动检查当前账号并开始监听；首次使用尚未登录时，可在设置中完成登录再开始。若已安装旧版，请先退出并从 Applications 中移除「审批台.app」，再安装「跃鲤.app」，避免两个登录项同时存在。首次以跃鲤启动时，会把旧 `ApprovalDesk/settings.json` 自动迁移到 `LeapKoi/settings.json`，账号 Token、群聊和策略保持不变。
 
@@ -40,7 +40,7 @@
 - **完整处理策略**：锁屏、手动暂停、新消息排队或丢弃、队列溢出、并发数、超时、重试与回执条件均可配置。
 - **原生桌面体验**：独立设置窗口、原生左上角关闭按钮、深浅色、登录启动、通知定位请求与统一应用图标。
 
-应用图标以米白宣纸为底，用水墨锦鲤、朱砂日点和薄荷鱼鳍表达「鲤鱼跃龙门」的放行与跃迁。菜单栏和侧栏使用从原图提取的单色锦鲤模板；朱砂点随监听、暂停和异常状态变化。[浅色图标](docs/previews/icon-family-light.png) · [深色图标](docs/previews/icon-family-dark.png)。
+应用图标以米白宣纸为底，用水墨锦鲤、朱砂日点和薄荷鱼鳍表达「鲤鱼跃龙门」的放行与跃迁。菜单栏和窗口顶栏使用从原图提取的单色锦鲤模板；朱砂点随监听、暂停和异常状态变化。[浅色图标](docs/previews/icon-family-light.png) · [深色图标](docs/previews/icon-family-dark.png)。
 
 ## 默认行为
 
@@ -53,7 +53,7 @@
 | 添加「收到」 | 全部成功，且包含本人完成的合并 |
 | 登录 Mac 后启动 | 开启 |
 | 打开应用后自动监听 | 开启 |
-| 打开应用时显示工作台 | 关闭 |
+| 打开应用时显示数据面板 | 关闭 |
 
 已有自定义设置优先，更新应用不会重置这些选项。账号与消息来源的更改在下一次监听时应用；暂停、锁屏和新消息处置策略即时应用；并发、回执和重试参数在下一条消息开始时读取。
 
@@ -103,4 +103,4 @@ python3 -B scripts/render_previews.py
 
 GitHub Actions 会分别构建和验证两种 Mac 架构。全部通过后，自动公开对应 Release，包含两个 DMG、两个 ZIP 和 `SHA256SUMS.txt`。应用版本、引擎版本、组件清单、文件名与版本标签保持一致；不一致时发布会停止。已公开的同版本安装包不会被覆盖。
 
-更多界面：[浅色工作台](docs/previews/workspace-light.png) · [消息来源](docs/previews/settings-sources-light.png) · [执行与队列](docs/previews/settings-execution-dark.png) · [菜单栏面板](docs/previews/menubar-dark.png)。仓库中的界面截图均为模拟请求预览。
+更多界面：[浅色数据面板](docs/previews/workspace-light.png) · [连接设置](docs/previews/settings-source-light.png) · [执行设置](docs/previews/settings-gate-dark.png) · [菜单栏面板](docs/previews/menubar-dark.png)。仓库中的界面截图均为模拟请求预览。

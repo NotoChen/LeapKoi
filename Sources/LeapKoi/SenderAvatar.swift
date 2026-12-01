@@ -2,6 +2,17 @@ import AppKit
 import ImageIO
 import SwiftUI
 
+private final class AvatarRedirectGuard: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        // Avatars are static resources. A redirect can only move the request
+        // to a host outside the allowlist, so stop at the original response.
+        completionHandler(nil)
+    }
+}
+
 @MainActor
 final class AvatarImageCache {
     static let shared = AvatarImageCache()
@@ -11,8 +22,16 @@ final class AvatarImageCache {
     private var requests: [URL: Task<NSImage?, Never>] = [:]
     private let session: URLSession
 
-    init(session: URLSession = .shared) {
-        self.session = session
+    init(session: URLSession? = nil) {
+        if let session {
+            self.session = session
+        } else {
+            let configuration = URLSessionConfiguration.default
+            configuration.requestCachePolicy = .returnCacheDataElseLoad
+            self.session = URLSession(configuration: configuration,
+                                      delegate: AvatarRedirectGuard(),
+                                      delegateQueue: nil)
+        }
         images.countLimit = 256
         images.totalCostLimit = 16 * 1024 * 1024
     }
@@ -46,22 +65,28 @@ final class AvatarImageCache {
         guard Self.isAllowed(url, gitlabHost: gitlabHost) else { return nil }
         if let image = images.object(forKey: url as NSURL) { return image }
         if let pending = requests[url] { return await pending.value }
-        let pending = Task<NSImage?, Never> {
+        let session = self.session
+        let byteLimit = Self.maximumBytes
+        let pending = Task.detached(priority: .utility) { () -> NSImage? in
             do {
                 let request = URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 10)
-                let (data, response) = try await session.data(for: request)
+                let (bytes, response) = try await session.bytes(for: request)
                 guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-                      data.count <= Self.maximumBytes,
-                      http.expectedContentLength <= Int64(Self.maximumBytes) || http.expectedContentLength < 0 else {
+                      http.expectedContentLength <= Int64(byteLimit) || http.expectedContentLength < 0 else {
                     return nil
                 }
-                // Image decoding can be a few milliseconds per image. Run it
-                // away from the main actor so a burst of avatars cannot delay
-                // task list updates or approval controls.
-                let bitmap = await Task.detached(priority: .utility) {
-                    Self.thumbnail(from: data)
-                }.value
-                guard let bitmap else { return nil }
+                // Collect in bounded chunks: the previous data(for:) buffered
+                // the whole body before the size check, so one oversized
+                // response could balloon memory on every avatar load.
+                var data = Data()
+                if http.expectedContentLength > 0 {
+                    data.reserveCapacity(min(byteLimit, Int(http.expectedContentLength)))
+                }
+                for try await byte in bytes {
+                    data.append(byte)
+                    if data.count > byteLimit { return nil }
+                }
+                guard let bitmap = Self.thumbnail(from: data) else { return nil }
                 return NSImage(
                     cgImage: bitmap,
                     size: NSSize(width: bitmap.width, height: bitmap.height)
@@ -81,26 +106,26 @@ struct SenderAvatar: View {
     let url: String
     var size: CGFloat = 32
     var gitlabHost: String = ""
+    var circular = false
     @State private var image: NSImage?
     @State private var loadedURL = ""
-    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: size * (circular ? 0.5 : 0.3), style: .continuous)
         ZStack {
             if loadedURL == url, let image {
                 Image(nsImage: image).resizable().scaledToFill()
             } else {
-                Text(String(name.prefix(1))).font(.system(size: size * 0.42, weight: .medium))
-                    .foregroundStyle(Color.brand)
+                Text(String(name.prefix(1))).font(Koi.sans(size * 0.42, weight: .medium))
+                    .foregroundStyle(Koi.ink2)
             }
         }
         .frame(width: size, height: size)
-        .background(Color.primary.opacity(scheme == .dark ? 0.055 : 0.035))
+        .background(Koi.paper2)
         .clipShape(shape)
-        .overlay(shape.strokeBorder(Color.primary.opacity(scheme == .dark ? 0.1 : 0.07), lineWidth: 0.5))
+        .overlay(shape.strokeBorder(Koi.line, lineWidth: 0.6))
         .accessibilityHidden(true)
-        .task(id: url) {
+        .task(id: "\(url)|\(gitlabHost)") {
             guard let target = URL(string: url), AvatarImageCache.isAllowed(target, gitlabHost: gitlabHost) else {
                 image = nil; loadedURL = url; return
             }

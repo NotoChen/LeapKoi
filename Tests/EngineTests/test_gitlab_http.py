@@ -1,6 +1,8 @@
 import http.client
 import json
+import os
 from pathlib import Path
+import socket
 import ssl
 import subprocess
 import sys
@@ -10,7 +12,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Engine"))
 import listener_core as core
-from gitlab_http import GitLabHTTPClient
+from gitlab_http import GitLabHTTPClient, _BoundedHTTPSConnection, _DnsResolver
 
 
 class FakeResponse:
@@ -92,6 +94,38 @@ class GitLabHTTPTests(unittest.TestCase):
                 client.api("user", "查询当前账号")
         self.assertEqual(len(connection.requests), 2)
         self.assertTrue(raised.exception.retryable)
+
+    def test_write_rebuilds_a_stale_connection_once(self):
+        client = self.client()
+        ref = core.parse_mr_url(
+            "https://git2.superboss.cc/erp/core/-/merge_requests/11"
+        )
+        connection = FakeConnection([
+            ConnectionResetError("stale keep-alive"),
+            FakeResponse(b""),
+        ])
+        with patch.object(client, "_connection", return_value=connection):
+            client.approve(ref, "sha-checked", False)
+        self.assertEqual(
+            [request[0] for request in connection.requests],
+            ["POST", "POST"],
+        )
+
+    def test_write_reports_the_second_transport_failure(self):
+        client = self.client()
+        ref = core.parse_mr_url(
+            "https://git2.superboss.cc/erp/core/-/merge_requests/12"
+        )
+        connection = FakeConnection([
+            ConnectionResetError("stale keep-alive"),
+            BrokenPipeError("connection closed"),
+        ])
+        with patch.object(client, "_connection", return_value=connection):
+            with self.assertRaises(core.AutomationError) as raised:
+                client.merge(ref, "sha-checked", False)
+        self.assertEqual(len(connection.requests), 2)
+        self.assertTrue(raised.exception.retryable)
+        self.assertIn("临时网络故障", str(raised.exception))
 
     def test_glab_token_is_resolved_once_and_never_written_to_logs(self):
         client = self.client(primary_token="")
@@ -181,6 +215,42 @@ class GitLabHTTPTests(unittest.TestCase):
         with patch.object(client, "_connection", return_value=connection):
             self.assertEqual(client.commit_count(ref), 3)
 
+    def test_commit_count_uses_the_server_total_on_the_first_page(self):
+        client = self.client()
+        ref = core.parse_mr_url(
+            "https://git2.superboss.cc/erp/core/-/merge_requests/9"
+        )
+        connection = FakeConnection([
+            FakeResponse([{"id": "a"}], {"X-Total": "250", "X-Next-Page": "2"}),
+        ])
+        with patch.object(client, "_connection", return_value=connection):
+            self.assertEqual(client.commit_count(ref), 250)
+        self.assertEqual(len(connection.requests), 1)
+
+    def test_dns_resolver_reuses_one_thread_and_caches_answers(self):
+        resolver = _DnsResolver()
+        resolved = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.9", 443))]
+        threads = []
+
+        def lookup(*_args, **_kwargs):
+            threads.append(threading.current_thread().name)
+            return resolved
+
+        with patch("gitlab_http.socket.getaddrinfo", side_effect=lookup):
+            self.assertEqual(resolver.resolve("git2.superboss.cc", 443, 2), resolved)
+            self.assertEqual(resolver.resolve("git2.superboss.cc", 443, 2), resolved)
+        self.assertEqual(len(threads), 1)
+        self.assertTrue(threads[0].startswith("gitlab-dns"))
+
+    def test_environment_tokens_require_an_explicit_opt_in(self):
+        with patch.dict(os.environ, {"GITLAB_TOKEN": "env-token"}, clear=False):
+            enabled = self.client(primary_token="", allow_env_tokens=True)
+            self.assertEqual(enabled._token(False), "env-token")
+            disabled = self.client(primary_token="", allow_env_tokens=False)
+            completed = Mock(returncode=0, stdout="cli-token\n", stderr="")
+            with patch("gitlab_http.subprocess.run", return_value=completed):
+                self.assertEqual(disabled._token(False), "cli-token")
+
     def test_stop_event_prevents_a_new_direct_request(self):
         stop = threading.Event()
         stop.set()
@@ -189,6 +259,35 @@ class GitLabHTTPTests(unittest.TestCase):
             with self.assertRaises(core.ProcessingStopped):
                 client.api("user", "查询当前账号")
         opened.assert_not_called()
+
+    def test_dns_resolution_is_bounded_and_reports_a_network_error(self):
+        client = self.client()
+        release = threading.Event()
+
+        def stalled(*_args, **_kwargs):
+            release.wait(3)
+            return []
+
+        try:
+            with patch("gitlab_http.DIRECT_DNS_TIMEOUT_LIMIT_SECONDS", 0.05), \
+                 patch("gitlab_http.socket.getaddrinfo", side_effect=stalled):
+                with self.assertRaises(core.AutomationError) as raised:
+                    client._connection()
+        finally:
+            release.set()
+        self.assertIn("无法解析 GitLab 地址", str(raised.exception))
+        self.assertTrue(raised.exception.retryable)
+
+    def test_bounded_connection_connects_to_the_resolved_address(self):
+        connection = _BoundedHTTPSConnection("git2.superboss.cc", timeout=3)
+        fake_socket = Mock()
+        resolved = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.7", 443))]
+        with patch("gitlab_http.socket.getaddrinfo", return_value=resolved), \
+             patch("gitlab_http.socket.socket", return_value=fake_socket):
+            opened = connection._create_connection(("git2.superboss.cc", 443), 3)
+        self.assertIs(opened, fake_socket)
+        fake_socket.settimeout.assert_called_once_with(3)
+        fake_socket.connect.assert_called_once_with(("203.0.113.7", 443))
 
 
 if __name__ == "__main__":

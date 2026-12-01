@@ -61,6 +61,34 @@ final class SettingsTests: XCTestCase {
         catch { XCTAssertTrue(!FileManager.default.fileExists(atPath: file.path)) }
     }
 
+    func testSavedConfigurationIsReadableOnlyByItsOwner() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = folder.appendingPathComponent("settings.json")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        var settings = AppSettings()
+        settings.gitlabToken = "fixture-token"
+        try settings.save(to: file)
+        let fileMode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber
+        let folderMode = try FileManager.default.attributesOfItem(atPath: folder.path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual(fileMode?.intValue, 0o600)
+        XCTAssertEqual(folderMode?.intValue, 0o700)
+    }
+
+    func testExistingLooseConfigurationIsTightenedOnLoad() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = folder.appendingPathComponent("settings.json")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("{\"schema_version\":\(AppSettings.currentSchemaVersion)}".utf8).write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+        _ = try AppSettings.load(from: file)
+        let fileMode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber
+        let folderMode = try FileManager.default.attributesOfItem(atPath: folder.path)[.posixPermissions] as? NSNumber
+        XCTAssertEqual(fileMode?.intValue, 0o600)
+        XCTAssertEqual(folderMode?.intValue, 0o700)
+    }
+
     func testConfigurationSchemaMustMatchTheApplication() throws {
         for version in [0, AppSettings.currentSchemaVersion + 1] {
             let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".json")
@@ -157,6 +185,19 @@ final class SettingsTests: XCTestCase {
         XCTAssertEqual(knownOther.mergeSummary, "合并人：GitLab 未返回")
     }
 
+    func testMergeFailuresDistinguishConflictsFromOtherErrors() {
+        let conflict = MRItem(["key": "project!1", "status": "failed", "stage": "merge",
+                               "error": "合并请求不可合并：存在合并冲突"])
+        XCTAssertEqual(conflict.mergeFailureText, "合并冲突")
+        let blocked = MRItem(["key": "project!1", "status": "failed", "stage": "merge",
+                              "error": "HTTP 405 Method Not Allowed"])
+        XCTAssertEqual(blocked.mergeFailureText, "合并失败")
+        let task = ApprovalTask(["id": "failed", "sender": "成员", "status": "failed",
+                                 "mrs": [["key": "project!1", "status": "failed", "stage": "merge",
+                                          "error": "HTTP 405 Method Not Allowed"]]])
+        XCTAssertEqual(task.flowStatusText, "合并失败")
+    }
+
     func testApprovalAndMergeSummariesListActualPeople() {
         var mr = MRItem(["key": "project!1", "status": "completed"])
         mr.merge(["approvers": ["张三", "李四"], "approvals_known": true, "approved_by_own": false])
@@ -208,6 +249,18 @@ final class SettingsTests: XCTestCase {
             ["project!1：审批人 张三、当前账号 · 合并人 协作成员"]
         )
     }
+
+    func testMRCountUsesAvailableSummaryWhenDetailsAreMissing() {
+        var task = ApprovalTask(["id": "task", "sender": "测试", "status": "completed",
+                                 "mr_summaries": ["project!1：审批人 张三 · 合并人 李四",
+                                                  "project!2：审批人 张三 · 合并人 李四"]])
+        XCTAssertEqual(task.mrCount, 2)
+        XCTAssertEqual(task.mrCountText, "2 个 MR")
+        task.mrSummaries = []
+        XCTAssertEqual(task.mrCountText, "0 个 MR")
+        task.status = "queued"
+        XCTAssertEqual(task.mrCountText, "等待解析")
+    }
 }
 
 #if !canImport(XCTest)
@@ -217,6 +270,8 @@ final class SettingsTests: XCTestCase {
         try tests.testJSONRoundTripKeepsIndependentPoliciesAndPlainToken()
         try tests.testPartialConfigurationGetsDefaults()
         tests.testInvalidCapacityIsRejectedBeforeSaving()
+        try tests.testSavedConfigurationIsReadableOnlyByItsOwner()
+        try tests.testExistingLooseConfigurationIsTightenedOnLoad()
         try tests.testConfigurationSchemaMustMatchTheApplication()
         try tests.testGitlabHostIsNormalizedAndStrictlyValidated()
         tests.testTaskSnapshotsAndMRFailureStageSurviveUpdates()
@@ -225,11 +280,13 @@ final class SettingsTests: XCTestCase {
         tests.testSenderAvatarUpdatesKeepRequestAndMRState()
         tests.testConfirmedMergeReplacesErrorWithActualMerger()
         tests.testConfirmedMergeWithoutMergerKeepsIdentityUnknown()
+        tests.testMergeFailuresDistinguishConflictsFromOtherErrors()
         tests.testApprovalAndMergeSummariesListActualPeople()
         tests.testApprovalAndMergeIdentityUnknownStatesAreExplicit()
         tests.testTaskUpdateKeepsSeparateMergeCounts()
         tests.testMRSummaryFollowsBackgroundApproverRefresh()
-        print("15 native model checks passed")
+        tests.testMRCountUsesAvailableSummaryWhenDetailsAreMissing()
+        print("19 native model checks passed")
         try await AvatarTests().testListAndDetailShareTheDownloadedImage()
         try await AvatarTests().testMissingOrInvalidImageReturnsThePlaceholderState()
         AvatarTests().testAvatarHostAllowlistRejectsUnsafeURLs()
@@ -268,7 +325,9 @@ final class SettingsTests: XCTestCase {
         try app.testRejectedGroupSendDoesNotLeaveTheModelBusy()
         try app.testPendingTextEditIsFlushedBeforeGroupSearch()
         try app.testCompletedCountIncludesPartialTasks()
-        print("32 native startup, login-item and account checks passed")
+        try app.testVisibleTaskCachesFollowFilterAndSearchWithoutRescanningInViews()
+        try app.testLogStoreKeepsTheNewestEntriesAndScopesThemToTheirTask()
+        print("34 native startup, login-item and account checks passed")
         try app.testBothGroupSelectorsDisplayCandidatesAndSaveTheSelectedGroup()
         try app.testFailedGroupSearchCanBeRetriedAndAnEmptyResultEndsLoading()
         try app.testGroupSelectionWhileActiveSavesForNextStartAndKeepsTasks()

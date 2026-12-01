@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import queue
 import subprocess
@@ -26,9 +26,18 @@ class PolicyGate(core.ScreenLockGuard):
         self.settings = settings
         self.paused = threading.Event()
         self.locked = False
+        # Wakes paused/locked waiters as soon as the gate state changes
+        # instead of making every waiter poll the OS lock state.
+        self._changed = threading.Event()
+
+    def wake(self) -> None:
+        self._changed.set()
 
     def refresh(self) -> bool:
-        self.locked = super().is_locked_or_unknown()
+        locked = super().is_locked_or_unknown()
+        if locked != self.locked:
+            self.locked = locked
+            self._changed.set()
         return self.locked
 
     def reason(self) -> str:
@@ -52,7 +61,16 @@ class PolicyGate(core.ScreenLockGuard):
             if not announced:
                 self.console.info(f"{'已手动暂停' if reason == 'paused' else '电脑已锁屏'}，等待恢复后{action}")
                 announced = True
-            stop_event.wait(0.3)
+            # Clear before re-checking so a change made between the check and
+            # the wait cannot be missed. The timeout is only a safety net for
+            # lock-state transitions detected by the monitor thread.
+            self._changed.clear()
+            self.refresh()
+            if not self.reason():
+                return True
+            if stop_event.is_set():
+                return False
+            self._changed.wait(timeout=0.5)
         return False
 
 
@@ -78,10 +96,10 @@ class ApplicationEngine(core.ApprovalEngine):
         self._stages: dict[str, str] = {}
         self._approved_refs: set[str] = set()
         self._merged_refs: set[str] = set()
-        # Keep worker threads alive across messages so their thread-local
-        # HTTPS connections can be reused instead of paying a TLS handshake
-        # for every MR.
-        self._approval_pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="approval-mr")
+        # MR workers are created per task, one per allowed slot. Keeping the
+        # thread count equal to max_concurrent_mrs (instead of a fixed 16
+        # threads that mostly wait on a condition) preserves thread-local
+        # HTTPS connections while avoiding idle thread piles.
         self._approval_cv = threading.Condition()
         self._approval_active = 0
         self._approval_prefetch_pool = ThreadPoolExecutor(
@@ -112,15 +130,19 @@ class ApplicationEngine(core.ApprovalEngine):
                 client.command_timeout = settings["command_timeout_seconds"]
                 client.retry_attempts = settings["max_attempts"]
                 client.retry_delays = tuple(settings["retry_delays"])
+        # A raised limit should start waiting MRs immediately.
+        self.wake_waiters()
+
+    def wake_waiters(self) -> None:
+        with self._approval_cv:
+            self._approval_cv.notify_all()
 
     def close(self) -> None:
         with self._metadata_lock:
             if self._closed:
                 return
             self._closed = True
-        with self._approval_cv:
-            self._approval_cv.notify_all()
-        self._approval_pool.shutdown(wait=False, cancel_futures=True)
+        self.wake_waiters()
         self._approval_prefetch_pool.shutdown(wait=False, cancel_futures=True)
         self._metadata_pool.shutdown(wait=False, cancel_futures=True)
         self._commit_pool.shutdown(wait=False, cancel_futures=True)
@@ -133,7 +155,7 @@ class ApplicationEngine(core.ApprovalEngine):
                 and not self.stop_event.is_set()
                 and self._approval_active >= max(1, self.max_concurrent_mrs)
             ):
-                self._approval_cv.wait(timeout=0.5)
+                self._approval_cv.wait()
             if self._closed or self.stop_event.is_set():
                 raise core.ProcessingStopped("监听正在停止，未继续执行 MR")
             self._approval_active += 1
@@ -142,7 +164,7 @@ class ApplicationEngine(core.ApprovalEngine):
         finally:
             with self._approval_cv:
                 self._approval_active = max(0, self._approval_active - 1)
-                self._approval_cv.notify()
+                self._approval_cv.notify_all()
 
     def _mr(self, ref: core.MRRef, **fields: Any) -> None:
         self.events.send("mr", task_id=self.task_id, key=ref.key, **fields)
@@ -175,7 +197,7 @@ class ApplicationEngine(core.ApprovalEngine):
         try:
             plan = super()._preflight_one(ref, index, total)
         except core.AutomationError:
-            details = getattr(self.glab, "details_cache", {}).get(ref.key)
+            details = self._cached_details(ref)
             if details is not None:
                 self._publish_details(details)
             raise
@@ -183,12 +205,25 @@ class ApplicationEngine(core.ApprovalEngine):
         self._publish_approvals(ref, plan.approvals, plan.approvals_known)
         return plan
 
+    def _cached_details(self, ref: core.MRRef):
+        lookup = getattr(self.glab, "cached_details", None)
+        if callable(lookup):
+            return lookup(ref)
+        cache = getattr(self.glab, "details_cache", {})
+        return cache.get(ref.key) if isinstance(cache, dict) else None
+
+    def _cached_commit_count(self, ref: core.MRRef):
+        lookup = getattr(self.glab, "cached_commit_count", None)
+        if callable(lookup):
+            return lookup(ref)
+        counts = getattr(self.glab, "commit_counts", {})
+        return counts.get(ref.key) if isinstance(counts, dict) else None
+
     def _publish_details(self, details: core.MRDetails, actor: str | None = None) -> None:
         ref = details.ref
-        counts = getattr(self.glab, "commit_counts", {})
         self._mr(ref, url=details.web_url or ref.url, title=details.title, source_branch=details.source_branch,
                  target_branch=details.target_branch, changes_count=details.changes_count,
-                 commit_count=counts.get(ref.key), author=details.author_name,
+                 commit_count=self._cached_commit_count(ref), author=details.author_name,
                  sha=details.sha, created_at=details.created_at, updated_at=details.updated_at,
                  merged_by=details.merged_by_name, **({"actor": actor} if actor is not None else {}))
 
@@ -277,8 +312,7 @@ class ApplicationEngine(core.ApprovalEngine):
         )
 
     def _ensure_commit_count(self, ref: core.MRRef) -> None:
-        counts = getattr(self.glab, "commit_counts", None)
-        if isinstance(counts, dict) and ref.key in counts:
+        if self._cached_commit_count(ref) is not None:
             return
         task_id = self.task_id
         pending_key = (task_id, ref.key)
@@ -288,21 +322,24 @@ class ApplicationEngine(core.ApprovalEngine):
             self.console.local.mr_key = ref.key
             try:
                 try:
-                    self.glab.commit_count(ref)
+                    count = self.glab.commit_count(ref)
                 except core.AutomationError as error:
                     self.console.warning(f"{ref.key} 无法读取提交数，不影响审批结果：{error}")
                     self.console.debug(error.detail)
                     return
-                if isinstance(counts, dict):
-                    self.events.send(
-                        "mr",
-                        task_id=task_id,
-                        key=ref.key,
-                        commit_count=counts.get(ref.key),
-                    )
+                self.events.send(
+                    "mr",
+                    task_id=task_id,
+                    key=ref.key,
+                    commit_count=count,
+                )
             finally:
                 with self._metadata_lock:
                     self._metadata_pending.discard(pending_key)
+                # These pools are shared; later log lines on this thread must
+                # not be attributed to the finished task or MR.
+                self.console.local.task_id = ""
+                self.console.local.mr_key = ""
 
         with self._metadata_lock:
             if pending_key in self._metadata_pending or self._closed:
@@ -353,7 +390,9 @@ class ApplicationEngine(core.ApprovalEngine):
             self.console.local.task_id = task_id
             self.console.local.mr_key = ref.key
             try:
-                fresh = self._load_preflight_approvals(ref, plan.use_leader)
+                # Read after the merge write. A prefetched pre-merge approval
+                # snapshot would miss the approval this run just created.
+                fresh = self.glab.approvals(ref, plan.use_leader)
                 if previous_approvals is not None:
                     for user_id, name in previous_approvals.approved_by.items():
                         fresh.approved_by.setdefault(user_id, name)
@@ -380,6 +419,8 @@ class ApplicationEngine(core.ApprovalEngine):
             finally:
                 with self._metadata_lock:
                     self._approval_refresh_pending.discard(refresh_key)
+                self.console.local.task_id = ""
+                self.console.local.mr_key = ""
 
         try:
             self._metadata_pool.submit(load)
@@ -437,6 +478,10 @@ class ApplicationEngine(core.ApprovalEngine):
                 self.active_mrs -= 1
             self.progress()
             self._clear_state(ref)
+            # Do not let a reused worker thread attribute later log lines to
+            # this finished MR.
+            self.console.local.task_id = ""
+            self.console.local.mr_key = ""
 
     def _publish_progress(
         self,
@@ -485,6 +530,70 @@ class ApplicationEngine(core.ApprovalEngine):
             error="",
         )
 
+    def _process_parallel(
+        self,
+        task: core.MessageTask,
+        total: int,
+        started: float,
+    ) -> tuple[dict[int, core.MRResult], bool, int]:
+        """Run a multi-MR message with exactly as many workers as allowed.
+
+        The supervisor reacts to two signals: an MR completion frees a slot and
+        a settings change may raise or lower the limit. Workers never poll.
+        """
+        results: dict[int, core.MRResult] = {}
+        results_lock = threading.Lock()
+        pending: queue.Queue[int] = queue.Queue()
+        for index in range(1, total + 1):
+            pending.put(index)
+        stopped_state = {"stopped": False, "stopped_count": 0}
+
+        def consume() -> None:
+            while True:
+                try:
+                    index = pending.get_nowait()
+                except queue.Empty:
+                    return
+                ref = task.refs[index - 1]
+                try:
+                    result = self._run_limited(ref, index, total)
+                except core.ProcessingStopped:
+                    with results_lock:
+                        stopped_state["stopped"] = True
+                        stopped_state["stopped_count"] += 1
+                    result = core.MRResult()
+                    self._mr(ref, status="stopped", stage="", error="",
+                             summary="监听已停止，未继续处理")
+                except Exception as error:
+                    message = f"任务处理异常：{error}"
+                    self.console.error(message)
+                    self.console.debug(repr(error))
+                    result = core.MRResult(error=message)
+                with results_lock:
+                    results[index] = result
+                    self._publish_progress(task, results, total, started)
+                self.wake_waiters()
+
+        workers: list[threading.Thread] = []
+        while True:
+            desired = min(max(1, self.max_concurrent_mrs), total)
+            while len(workers) < desired and not pending.empty() and not self._closed:
+                worker = threading.Thread(
+                    target=consume,
+                    name=f"approval-mr-{len(workers) + 1}",
+                    daemon=True,
+                )
+                worker.start()
+                workers.append(worker)
+            workers = [worker for worker in workers if worker.is_alive()]
+            if pending.empty() and not workers:
+                break
+            with self._approval_cv:
+                # Woken by every completion, a settings edit and stop. The
+                # timeout only guards against a missed notification.
+                self._approval_cv.wait(timeout=0.5)
+        return results, stopped_state["stopped"], stopped_state["stopped_count"]
+
     def process(self, task: core.MessageTask) -> None:
         self.apply_settings(self.settings)
         self.task_id = task.event_key
@@ -510,31 +619,7 @@ class ApplicationEngine(core.ApprovalEngine):
                 self.console.debug(repr(error))
                 results[1] = core.MRResult(error=message)
         else:
-            futures = {
-                self._approval_pool.submit(self._run_limited, ref, i, total): i
-                for i, ref in enumerate(task.refs, 1)
-            }
-            for future in as_completed(futures):
-                index = futures[future]
-                try:
-                    results[index] = future.result()
-                except core.ProcessingStopped:
-                    stopped = True
-                    stopped_count += 1
-                    results[index] = core.MRResult()
-                    self._mr(
-                        task.refs[index - 1],
-                        status="stopped",
-                        stage="",
-                        error="",
-                        summary="监听已停止，未继续处理",
-                    )
-                except Exception as error:
-                    message = f"任务处理异常：{error}"
-                    self.console.error(message)
-                    self.console.debug(repr(error))
-                    results[index] = core.MRResult(error=message)
-                self._publish_progress(task, results, total, started)
+            results, stopped, stopped_count = self._process_parallel(task, total, started)
         approvals = sum(r.approved_count for r in results.values())
         merges = sum(r.merged_count for r in results.values())
         errors = [r.error for r in results.values() if r.error]
@@ -710,6 +795,8 @@ class ApplicationRuntime(core.ListenerRuntime):
             self.engine.apply_settings(current)
         else:
             self.engine.settings = current
+        # A changed process_while_locked value must release waiters now.
+        self.screen_lock.wake()
 
     def _trim_queue_to_capacity(self) -> None:
         """Discard waiting messages if a live setting reduced queue capacity."""
@@ -736,6 +823,7 @@ class ApplicationRuntime(core.ListenerRuntime):
 
     def set_paused(self, paused: bool) -> None:
         self.screen_lock.paused.set() if paused else self.screen_lock.paused.clear()
+        self.screen_lock.wake()
         self.emit_state()
 
     def _monitor(self) -> None:
@@ -748,7 +836,8 @@ class ApplicationRuntime(core.ListenerRuntime):
                 previous = state
             self.monitor_stop.wait(1)
 
-    def _task_record(self, event: Mapping[str, Any], key: str, sender: str, refs=(), **values: Any) -> None:
+    def _task_record(self, event: Mapping[str, Any], key: str, sender: str, refs=(), *,
+                     request_avatar: bool = True, **values: Any) -> str:
         sender_id = str(event.get("sender_open_dingtalk_id", ""))
         event_avatar = avatar_url(core.first_avatar_value(event))
         if event_avatar and sender_id:
@@ -764,10 +853,13 @@ class ApplicationRuntime(core.ListenerRuntime):
             "mrs": [{"key": r.key, "url": r.url, "title": "", "status": "waiting"} for r in refs],
             **values,
         })
-        if not event_avatar and values.get("status") != "discarded" and sender_id in self.allowed_senders:
+        if request_avatar and not event_avatar and values.get("status") != "discarded" and sender_id in self.allowed_senders:
             self.avatars.request(self.allowed_senders[sender_id], key)
+        return event_avatar
 
     def _handle_event(self, event: Mapping[str, Any]) -> None:
+        if self.stop_event.is_set():
+            return
         matched, _ = core.event_matches(event, self.allowed_senders, self.approval_group.open_conversation_id)
         if not matched:
             return
@@ -834,14 +926,20 @@ class ApplicationRuntime(core.ListenerRuntime):
             # A message is only considered accepted after it is actually in
             # the queue. Pause/lock discards and failed queue writes must stay
             # retryable by the source instead of poisoning the dedup cache.
-            self._task_record(
+            embedded_avatar = self._task_record(
                 event,
                 key,
                 sender,
                 refs,
+                request_avatar=False,
                 quoted=used_quote,
                 summary="等待手动恢复" if reason == "paused" else "等待解锁" if reason == "locked" else "等待处理",
             )
+            # Record the queue entry before the task becomes visible to the
+            # worker. The worker pops this map as soon as it finishes, so
+            # registering after put_nowait left permanent stale entries.
+            self.enqueued[key] = time.monotonic()
+            self.recent_messages.add_if_new(key)
             while True:
                 try:
                     self.tasks.put_nowait(task)
@@ -860,8 +958,10 @@ class ApplicationRuntime(core.ListenerRuntime):
                     if old is not None:
                         self._discard(old, "队列已满，按设置移除了最早的待处理消息")
                     self.tasks.task_done()
-            self.enqueued[key] = time.monotonic()
-            self.recent_messages.add_if_new(key)
+            # Only spend a lookup on a message that is actually queued.
+            sender_id = str(event["sender_open_dingtalk_id"])
+            if not embedded_avatar and sender_id in self.allowed_senders:
+                self.avatars.request(self.allowed_senders[sender_id], key)
         self.emit_state()
 
     def _discard(self, task: core.MessageTask, reason: str) -> None:
@@ -922,12 +1022,10 @@ class ApplicationRuntime(core.ListenerRuntime):
 
     def _worker(self) -> None:
         while True:
-            if not self.stop_event.is_set() and self.screen_lock.reason():
-                self.stop_event.wait(0.2)
-                continue
             try:
                 # The queue is woken by a message or by the explicit shutdown
                 # sentinel, so idle polling only adds latency to every click.
+                # Pause/lock waiting happens per task in wait_until_unlocked.
                 task = self.tasks.get()
             except queue.Empty:
                 continue
@@ -947,10 +1045,9 @@ class ApplicationRuntime(core.ListenerRuntime):
                     self._discard(task, "等待时间超过设置上限，已跳过")
                     continue
                 self.apply_settings(settings)
-                for name in ("commit_counts", "details_cache"):
-                    cache = getattr(self.engine.glab, name, None)
-                    if isinstance(cache, dict):
-                        cache.clear()
+                clear_caches = getattr(self.engine.glab, "clear_caches", None)
+                if callable(clear_caches):
+                    clear_caches()
                 self.engine.leader_identity = self.engine.configured_leader if settings["use_fallback_for_own_mr"] else None
                 self.active_task_id = task.event_key
                 self.console.local.task_id = task.event_key
@@ -969,6 +1066,8 @@ class ApplicationRuntime(core.ListenerRuntime):
             finally:
                 self._worker_active.clear()
                 self.active_task_id = ""
+                self.console.local.task_id = ""
+                self.console.local.mr_key = ""
                 self._release(task.refs)
                 self.enqueued.pop(task.event_key, None)
                 self.tasks.task_done()
@@ -999,12 +1098,16 @@ class ApplicationRuntime(core.ListenerRuntime):
         self.avatars.close()
         self.connection = "stopping"
         self.emit_state()
+        self.screen_lock.wake()
+        wake = getattr(self.engine, "wake_waiters", None)
+        if callable(wake):
+            wake()
         super().request_stop(signum)
 
     def run(self) -> int:
         self.screen_lock.refresh()
         monitor = threading.Thread(target=self._monitor, name="screen-state", daemon=True)
-        worker = threading.Thread(target=self._worker, name="approval-worker", daemon=False)
+        worker = threading.Thread(target=self._worker, name="approval-worker", daemon=True)
         self._start_mark_read_worker()
         monitor.start()
         worker.start()
@@ -1148,8 +1251,20 @@ class ApplicationRuntime(core.ListenerRuntime):
         finally:
             self.avatars.close()
             self.stop_event.set()
+            # Release every policy/MR waiter immediately; otherwise shutdown
+            # would wait for their safety timeouts before the join below.
+            self.screen_lock.wake()
+            wake = getattr(self.engine, "wake_waiters", None)
+            if callable(wake):
+                wake()
             self.clear_queue()
-            self.tasks.put(None)
+            while True:
+                try:
+                    self.tasks.put(None, timeout=0.2)
+                    break
+                except queue.Full:
+                    if not worker.is_alive():
+                        break
             worker.join(timeout=10)
             if worker.is_alive():
                 self.console.error("审批工作线程未能及时结束，可能仍有外部命令未响应")

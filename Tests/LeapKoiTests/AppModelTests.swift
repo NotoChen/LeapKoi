@@ -525,6 +525,49 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(TaskFilter.completed.includes(model.tasks[1]), true)
     }
 
+    func testVisibleTaskCachesFollowFilterAndSearchWithoutRescanningInViews() throws {
+        let (model, _, folder) = try fixture()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        model.tasks = [
+            ApprovalTask(["id": "failed", "sender": "甲", "status": "failed",
+                          "received_at": 100]),
+            ApprovalTask(["id": "running", "sender": "乙", "status": "running",
+                          "received_at": 200]),
+            ApprovalTask(["id": "done", "sender": "丙", "status": "completed",
+                          "received_at": 300, "mrs": [["key": "erp/core!7", "title": "支付修复"]]])
+        ]
+        XCTAssertEqual(model.visibleTaskIDs, ["failed", "running", "done"])
+        XCTAssertEqual(model.visibleTasksByLane[.stuck]?.map(\.id), ["failed"])
+        XCTAssertEqual(model.visibleTasksByLane[.running]?.map(\.id), ["running"])
+        XCTAssertEqual(model.visibleTasksByLane[.passed]?.map(\.id), ["done"])
+        XCTAssertNil(model.visibleTasksByLane[.waiting])
+
+        model.filter = .swimming
+        XCTAssertEqual(model.visibleTaskIDs, ["running"])
+        XCTAssertEqual(model.visibleTasks.map(\.id), ["running"])
+        XCTAssertNil(model.visibleTasksByLane[.stuck])
+
+        model.filter = .all
+        model.search = "erp/core!7"
+        XCTAssertEqual(model.visibleTaskIDs, ["done"])
+        XCTAssertEqual(model.visibleTasksByLane[.passed]?.map(\.id), ["done"])
+
+        model.search = "没有这个请求"
+        XCTAssertTrue(model.visibleTaskIDs.isEmpty)
+        XCTAssertTrue(model.visibleTasksByLane.isEmpty)
+    }
+
+    func testLogStoreKeepsTheNewestEntriesAndScopesThemToTheirTask() throws {
+        let store = LogStore(limit: 3)
+        for index in 0..<5 {
+            store.append(ActivityLog(level: "info", message: "\(index)",
+                                     taskId: index < 2 ? "old" : "new", mrKey: ""))
+        }
+        XCTAssertEqual(store.entries.map(\.message), ["2", "3", "4"])
+        XCTAssertTrue(store.entries(for: "old").isEmpty)
+        XCTAssertEqual(store.entries(for: "new").map(\.message), ["2", "3", "4"])
+    }
+
     func testWorkerLaunchFailureDoesNotLeaveAccountsLoading() throws {
         let (model, client, folder) = try fixture()
         defer { try? FileManager.default.removeItem(at: folder) }

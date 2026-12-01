@@ -2,11 +2,14 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Engine"))
+import configuration
 import listener_core as core
 from configuration import DEFAULTS, data_dir
 from lifecycle import startup_decision
@@ -22,6 +25,25 @@ class LifecycleTests(unittest.TestCase):
         with patch.dict(os.environ, {"APPROVALDESK_DATA_DIR": "/tmp/approvaldesk-old"}, clear=False):
             os.environ.pop("LEAPKOI_DATA_DIR", None)
             self.assertEqual(data_dir(), Path("/tmp/approvaldesk-old"))
+
+    def test_stale_staged_components_are_pruned_after_the_grace_period(self):
+        with tempfile.TemporaryDirectory() as folder:
+            components = Path(folder)
+            current = components / "dws-current"
+            stale = components / "dws-stale"
+            recent = components / "dws-recent"
+            unrelated = components / "cache"
+            for path in (current, stale, recent, unrelated):
+                path.mkdir()
+            old = time.time() - 1000
+            os.utime(stale, (old, old))
+            os.utime(unrelated, (old, old))
+            with patch.object(configuration, "STALE_COMPONENT_SECONDS", 10):
+                configuration._prune_stale_components(components, current)
+            self.assertTrue(current.exists())
+            self.assertTrue(recent.exists())
+            self.assertFalse(stale.exists())
+            self.assertTrue(unrelated.exists())
 
     def test_retryable_0_2_1_budget(self):
         for retryable, expected in [(False, 0), (True, 2), (None, 1)]:

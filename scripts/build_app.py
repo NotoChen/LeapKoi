@@ -168,11 +168,20 @@ def main():
         shutil.copy2(python_license, licenses / "Python-LICENSE.txt")
     urls = {("DWS" if name == "dws" else name) + "-LICENSE.txt": value["license_url"]
             for name, value in lock["components"].items()}
+    local_licenses = ROOT / "Resources/Licenses"
     for name, url in urls.items():
         target = licenses / name
-        if not target.exists():
+        if target.exists():
+            continue
+        cached = local_licenses / name
+        if cached.exists():
+            shutil.copy2(cached, target)
+            continue
+        try:
             with urllib.request.urlopen(url, timeout=30) as response:
                 target.write_bytes(response.read())
+        except OSError as error:
+            print(f"警告：无法下载许可证 {name}：{error}", flush=True)
 
     icon = ROOT / "Resources/AppIcon.icns"
     menu_mark = ROOT / "Resources/MenuBarKoi.png"

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 protocol EngineConnection: AnyObject {
@@ -24,15 +25,22 @@ extension EngineConnection {
 final class EngineClient: EngineConnection {
     private var process: Process?
     private var input: FileHandle?
-    private let readQueue = DispatchQueue(label: "leapkoi.engine.output")
+    private let inputQueue = DispatchQueue(label: "leapkoi.engine.input")
+    private let outputQueue = DispatchQueue(label: "leapkoi.engine.output")
+    private let errorQueue = DispatchQueue(label: "leapkoi.engine.errors")
     private var buffer = Data()
+    private var errorBuffer = Data()
     var onEvent: (([String: Any]) -> Void)?
     var onExit: (() -> Void)?
     var isRunning: Bool { process?.isRunning == true }
 
     func launch(dataDirectory: URL) throws {
         if isRunning { return }
-        readQueue.sync { buffer.removeAll(keepingCapacity: true) }
+        // The worker may close stdin while a queued write is in flight. A
+        // default SIGPIPE would terminate the whole app.
+        signal(SIGPIPE, SIG_IGN)
+        outputQueue.sync { buffer.removeAll(keepingCapacity: true) }
+        errorQueue.sync { errorBuffer.removeAll(keepingCapacity: true) }
         let resources = Bundle.main.resourceURL
         let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let root = resources.flatMap { FileManager.default.fileExists(atPath: $0.appendingPathComponent("Engine/worker.py").path) ? $0 : nil } ?? source
@@ -62,31 +70,58 @@ final class EngineClient: EngineConnection {
         child.standardOutput = stdout
         child.standardInput = stdin
         child.standardError = stderr
-        input = stdin.fileHandleForWriting
-        stdout.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil; return }
-            self?.readQueue.async { [weak self] in self?.consume(data) }
-        }
-        stderr.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let data = handle.availableData
-            if data.isEmpty { handle.readabilityHandler = nil; return }
-            if let text = String(data: data, encoding: .utf8), !text.isEmpty {
-                DispatchQueue.main.async { self?.onEvent?(["type": "log", "level": "error", "message": text]) }
+        let stdoutHandle = stdout.fileHandleForReading
+        let stderrHandle = stderr.fileHandleForReading
+        let readers = DispatchGroup()
+        readers.enter()
+        readers.enter()
+        func startReaders() {
+            outputQueue.async { [weak self] in
+                defer { readers.leave() }
+                while true {
+                    // availableData returns as soon as the pipe has bytes.
+                    // readData(ofLength:) waits for the full length or EOF,
+                    // which delayed every engine event until exit.
+                    let data = stdoutHandle.availableData
+                    if data.isEmpty { break }
+                    self?.consume(data)
+                }
+            }
+            errorQueue.async { [weak self] in
+                defer { readers.leave() }
+                while true {
+                    let data = stderrHandle.availableData
+                    if data.isEmpty { break }
+                    self?.consumeError(data)
+                }
+                self?.flushErrorBuffer()
             }
         }
-        child.terminationHandler = { [weak self] child in
-            self?.readQueue.async { [weak self] in
+        child.terminationHandler = { [weak self] finished in
+            // Drain whatever the worker printed before its exit event. A
+            // grandchild that inherited the pipe must not block quitting
+            // forever, so the wait is bounded.
+            DispatchQueue.global().async {
+                _ = readers.wait(timeout: .now() + 2)
                 DispatchQueue.main.async {
-                    guard let self, self.process === child else { return }
+                    guard let self, self.process === finished else { return }
                     self.input = nil
-                    self.onEvent?(["type": "worker_exit", "code": child.terminationStatus])
+                    self.onEvent?(["type": "worker_exit", "code": finished.terminationStatus])
                     self.onExit?()
                 }
             }
         }
         process = child
-        try child.run()
+        input = stdin.fileHandleForWriting
+        do {
+            try child.run()
+        } catch {
+            input = nil
+            process = nil
+            try? stdin.fileHandleForWriting.close()
+            throw error
+        }
+        startReaders()
     }
 
     private func consume(_ data: Data) {
@@ -96,6 +131,30 @@ final class EngineClient: EngineConnection {
             buffer.removeSubrange(...index)
             guard let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
             DispatchQueue.main.async { [weak self] in self?.onEvent?(event) }
+        }
+    }
+
+    private func consumeError(_ data: Data) {
+        errorBuffer.append(data)
+        while let index = errorBuffer.firstIndex(of: 10) {
+            let line = Data(errorBuffer[..<index])
+            errorBuffer.removeSubrange(...index)
+            emitLog(line)
+        }
+    }
+
+    private func flushErrorBuffer() {
+        guard !errorBuffer.isEmpty else { return }
+        let rest = errorBuffer
+        errorBuffer.removeAll(keepingCapacity: true)
+        emitLog(rest)
+    }
+
+    private func emitLog(_ data: Data) {
+        let text = String(decoding: data, as: UTF8.self)
+        guard !text.isEmpty else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.onEvent?(["type": "log", "level": "error", "message": text])
         }
     }
 
@@ -109,30 +168,46 @@ final class EngineClient: EngineConnection {
                       "message": "无法编码执行引擎命令：\(command)"])
             return false
         }
-        guard let input else {
+        guard let handle = input else {
             onEvent?(["type": "error", "command": command, "operation_rejected": true,
                       "message": "执行引擎未运行"])
             return false
         }
         data.append(10)
-        do {
-            try input.write(contentsOf: data)
-            return true
-        } catch {
-            onEvent?(["type": "error", "command": command, "operation_rejected": true,
-                      "message": "无法连接执行引擎：\(error.localizedDescription)"])
-            return false
+        inputQueue.async { [weak self] in
+            do {
+                try handle.write(contentsOf: data)
+            } catch {
+                DispatchQueue.main.async {
+                    self?.onEvent?(["type": "error", "command": command, "operation_rejected": true,
+                                    "message": "无法连接执行引擎：\(error.localizedDescription)"])
+                }
+            }
         }
+        return true
     }
 
     func shutdown() {
-        _ = send("shutdown")
-        try? input?.close()
+        let handle = input
         input = nil
+        inputQueue.async {
+            guard let handle else { return }
+            var data = Data(#"{"command":"shutdown"}"#.utf8)
+            data.append(10)
+            try? handle.write(contentsOf: data)
+            try? handle.close()
+        }
     }
 
     func terminate() {
         guard let child = process, child.isRunning else { return }
         child.terminate()
+        // Python may be stuck inside a synchronous external command. Give it
+        // a moment to unwind, then make sure app quit cannot hang on it.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 3) {
+            if child.isRunning {
+                kill(child.processIdentifier, SIGKILL)
+            }
+        }
     }
 }

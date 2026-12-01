@@ -301,6 +301,21 @@ class ExecutionTests(unittest.TestCase):
         self.assertIn(("merge", 1, "sha-original", True), self.glab.calls)
         self.assertEqual(self.receipts, [])
 
+    def test_approve_response_lost_after_gitlab_recorded_it_is_still_a_write(self):
+        ref = self.glab.add()
+        original = self.glab.approve
+
+        def approve_with_lost_response(ref, sha, use_leader=False):
+            original(ref, sha, use_leader)
+            raise core.AutomationError("approval response lost", retryable=True)
+
+        with patch.object(self.glab, "approve", side_effect=approve_with_lost_response):
+            result = self.process(ref)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["merged_count"], 1)
+        self.assertIn(("merge", 1, "sha-original", False), self.glab.calls)
+        self.assertTrue(self.mr_state(ref)["approved_by_own"])
+
     def test_already_merged_by_other_person_has_no_writes_or_receipt(self):
         ref = self.glab.add(state="merged", merged_by_id=20, merged_by_name="同事")
         self.glab.approvers[1] = {20: "张三"}

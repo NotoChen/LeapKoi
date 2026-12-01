@@ -5,13 +5,52 @@ import UserNotifications
 import ServiceManagement
 
 @MainActor
+final class LogStore: ObservableObject {
+    @Published private(set) var entries: [ActivityLog] = []
+    private let limit: Int
+
+    init(limit: Int = 2000) {
+        self.limit = limit
+    }
+
+    func append(_ entry: ActivityLog) {
+        entries.append(entry)
+        if entries.count > limit {
+            entries.removeFirst(entries.count - limit)
+        }
+    }
+
+    func entries(for taskId: String) -> [ActivityLog] {
+        entries.filter { $0.taskId == taskId }
+    }
+
+    func clear() {
+        entries.removeAll()
+    }
+}
+
+@MainActor
 final class AppModel: ObservableObject {
     @Published var settings: AppSettings { didSet { saveSettings(previous: oldValue) } }
-    @Published var tasks: [ApprovalTask] = []
-    @Published var logs: [ActivityLog] = []
+    @Published var tasks: [ApprovalTask] = [] {
+        didSet { refreshTaskCaches() }
+    }
+    let logStore = LogStore()
+    @Published private(set) var visibleTasks: [ApprovalTask] = []
+    @Published private(set) var visibleTaskIDs: Set<String> = []
+    @Published private(set) var visibleTasksByLane: [TaskLane: [ApprovalTask]] = [:]
+    @Published private(set) var completedCount = 0
+    @Published private(set) var stuckCount = 0
+    @Published private(set) var todayCount = 0
+    @Published private(set) var todayPassedCount = 0
+    @Published private(set) var todayStuckCount = 0
     @Published var checks: [EnvironmentCheck] = []
-    @Published var filter: TaskFilter = .all
-    @Published var search = ""
+    @Published var filter: TaskFilter = .all {
+        didSet { refreshTaskCaches() }
+    }
+    @Published var search = "" {
+        didSet { refreshTaskCaches() }
+    }
     @Published var selectedTaskId: String?
     @Published var status = "idle"
     @Published var connected = false
@@ -55,6 +94,7 @@ final class AppModel: ObservableObject {
     private var quitCompletion: (() -> Void)?
     private var demoRun: Task<Void, Never>?
     private var demoRunID = UUID()
+    private let demoQueueEnabled: Bool
     private var pendingAfterLaunch: String?
     private var pendingAccountRefresh = false
     private var pendingProfiles = false
@@ -64,6 +104,7 @@ final class AppModel: ObservableObject {
     private var operationAccountSignature = ""
     private var accountRefreshTask: Task<Void, Never>?
     private var operationTimeoutTask: Task<Void, Never>?
+    private var quitTimeoutTask: Task<Void, Never>?
     private var workerRestartTask: Task<Void, Never>?
     private var workerHealthTask: Task<Void, Never>?
     private var workerRestartAttempt = 0
@@ -103,9 +144,11 @@ final class AppModel: ObservableObject {
         }
     }
 
-    init(configURL: URL? = nil, demo: Bool? = nil, client: EngineConnection? = nil, loginItem: LoginItemManaging? = nil) {
+    init(configURL: URL? = nil, demo: Bool? = nil, client: EngineConnection? = nil,
+         loginItem: LoginItemManaging? = nil, demoQueue: Bool = true) {
         self.client = client ?? EngineClient()
         self.loginItem = loginItem ?? SystemLoginItemManager()
+        self.demoQueueEnabled = demoQueue
         let arguments = ProcessInfo.processInfo.arguments
         self.isDemo = demo ?? arguments.contains("--demo")
         let argumentURL: URL? = arguments.firstIndex(of: "--config").flatMap { arguments.indices.contains($0 + 1) ? URL(fileURLWithPath: arguments[$0 + 1]) : nil }
@@ -128,6 +171,7 @@ final class AppModel: ObservableObject {
         self.client.onExit = { [weak self] in
             guard let self else { return }
             if self.quitting {
+                self.quitTimeoutTask?.cancel(); self.quitTimeoutTask = nil
                 let completion = self.quitCompletion
                 self.quitCompletion = nil
                 completion?()
@@ -144,10 +188,54 @@ final class AppModel: ObservableObject {
     }
     var selectedTask: ApprovalTask? { tasks.first { $0.id == selectedTaskId } }
     var connectionNeedsRestart: Bool { isActive && listeningConfiguration?.needsRestart(for: settings) == true }
-    var visibleTasks: [ApprovalTask] {
-        tasks.filter { filter.includes($0) && (search.isEmpty || ($0.sender + $0.content + $0.mrs.map { $0.key + $0.title + $0.sourceBranch + $0.targetBranch }.joined()).localizedCaseInsensitiveContains(search)) }
+
+    /// Recompute every list and counter derived from the task array once per
+    /// change. Views read these on each layout pass; filtering inside a view
+    /// body made a long history re-scan the whole array many times per frame.
+    private func refreshTaskCaches() {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        var visible: [ApprovalTask] = []
+        var visibleIDs = Set<String>()
+        var lanes: [TaskLane: [ApprovalTask]] = [:]
+        var completed = 0
+        var stuck = 0
+        var today = 0
+        var todayPassed = 0
+        var todayStuck = 0
+        let calendar = Calendar.current
+        let startOfToday = calendar.startOfDay(for: Date())
+        let startOfTomorrow = calendar.date(byAdding: .day, value: 1, to: startOfToday) ?? Date.distantFuture
+        visible.reserveCapacity(tasks.count)
+        for task in tasks {
+            if ["completed", "partial"].contains(task.status) { completed += 1 }
+            if task.needsAttention { stuck += 1 }
+            if task.receivedAt >= startOfToday && task.receivedAt < startOfTomorrow {
+                today += 1
+                if task.isPassed { todayPassed += 1 }
+                if task.needsAttention { todayStuck += 1 }
+            }
+            guard filter.includes(task) else { continue }
+            if !query.isEmpty {
+                let haystack = task.sender + task.content
+                    + task.mrs.map { $0.key + $0.title + $0.sourceBranch + $0.targetBranch }.joined()
+                guard haystack.localizedCaseInsensitiveContains(query) else { continue }
+            }
+            visible.append(task)
+            visibleIDs.insert(task.id)
+            lanes[task.lane, default: []].append(task)
+        }
+        for lane in lanes.keys {
+            lanes[lane]?.sort { $0.receivedAt > $1.receivedAt }
+        }
+        visibleTasks = visible
+        visibleTaskIDs = visibleIDs
+        visibleTasksByLane = lanes
+        completedCount = completed
+        stuckCount = stuck
+        todayCount = today
+        todayPassedCount = todayPassed
+        todayStuckCount = todayStuck
     }
-    var completedCount: Int { tasks.filter { ["completed", "partial"].contains($0.status) }.count }
 
     func launch() {
         guard !launched else { return }
@@ -168,7 +256,15 @@ final class AppModel: ObservableObject {
     }
 
     private func launchWorker(restart: Bool = false) {
-        guard !client.isRunning else { return }
+        if client.isRunning {
+            // A timed-out worker may still be exiting. Terminate it and use
+            // the normal backoff instead of silently abandoning the restart.
+            if restart {
+                client.terminate()
+                scheduleWorkerRestart()
+            }
+            return
+        }
         if !restart {
             workerRestartTask?.cancel(); workerRestartTask = nil
             workerHealthTask?.cancel(); workerHealthTask = nil
@@ -621,7 +717,9 @@ final class AppModel: ObservableObject {
 
     func showTask(_ taskId: String) {
         filter = .all; search = ""
-        if tasks.contains(where: { $0.id == taskId }) { selectedTaskId = taskId }
+        if tasks.contains(where: { $0.id == taskId }) {
+            selectedTaskId = taskId
+        }
         openMainWindow?()
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -687,8 +785,23 @@ final class AppModel: ObservableObject {
         workerHealthTask?.cancel(); workerHealthTask = nil
         resumeAfterWorkerRestart = false
         pendingAfterLaunch = nil; pendingAccountRefresh = false; pendingProfiles = false
+        quitTimeoutTask?.cancel(); quitTimeoutTask = nil
         guard client.isRunning else { completion(); return }
         status = "stopping"
+        // Never let a wedged Python process keep the app in the Dock with no
+        // windows. Escalate to SIGTERM, then SIGKILL, and finish quitting.
+        quitTimeoutTask = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: 6_000_000_000) } catch { return }
+            guard let self, self.quitting else { return }
+            self.client.terminate()
+            do { try await Task.sleep(nanoseconds: 4_000_000_000) } catch { return }
+            guard self.quitting else { return }
+            self.client.terminate()
+            let completion = self.quitCompletion
+            self.quitCompletion = nil
+            self.quitTimeoutTask = nil
+            completion?()
+        }
         client.shutdown()
     }
 
@@ -781,8 +894,10 @@ final class AppModel: ObservableObject {
             if let taskId = event["task_id"] as? String, let key = event["key"] as? String,
                let index = tasks.firstIndex(where: { $0.id == taskId }), let mr = tasks[index].mrs.firstIndex(where: { $0.key == key }) { tasks[index].mrs[mr].merge(event) }
         case "log":
-            logs.append(ActivityLog(level: event["level"] as? String ?? "info", message: event["message"] as? String ?? "", taskId: event["task_id"] as? String ?? "", mrKey: event["mr_key"] as? String ?? ""))
-            if logs.count > 2000 { logs.removeFirst(logs.count - 2000) }
+            logStore.append(ActivityLog(level: event["level"] as? String ?? "info",
+                                        message: event["message"] as? String ?? "",
+                                        taskId: event["task_id"] as? String ?? "",
+                                        mrKey: event["mr_key"] as? String ?? ""))
         case "check":
             let item = EnvironmentCheck(id: event["id"] as? String ?? "", title: event["title"] as? String ?? "", status: event["status"] as? String ?? "", detail: event["detail"] as? String ?? "")
             if let index = checks.firstIndex(where: { $0.id == item.id }) { checks[index] = item } else { checks.append(item) }
@@ -843,11 +958,19 @@ final class AppModel: ObservableObject {
                 }
                 return
             }
+            let failedCommand = event["command"] as? String
             errorMessage = event["message"] as? String
             failPendingAccounts(errorMessage ?? "账号读取未完成，请重试")
             searchingGroups = false
             loadingProfiles = false
-            if isBusy { status = connected ? "listening" : "error" }
+            // Only commands that own the connection state may overwrite it.
+            // A failed account preflight used to flip an idle app to "error"
+            // even though the engine was healthy.
+            if failedCommand == "start" || failedCommand == "check" || failedCommand == "launch" {
+                status = "error"
+            } else if !isActive, ["checking", "starting", "stopping"].contains(status) {
+                status = "idle"
+            }
             if authStatus == "running" { authStatus = "failed" }
             if event["command"] as? String == currentOperation {
                 operationTimeoutTask?.cancel(); operationTimeoutTask = nil
@@ -865,7 +988,20 @@ final class AppModel: ObservableObject {
     }
 
     private func trimActivity() {
-        while tasks.count > settings.activityLimit, let index = tasks.lastIndex(where: { !$0.waiting && !$0.running && $0.id != selectedTaskId }) { tasks.remove(at: index) }
+        let limit = settings.activityLimit
+        guard tasks.count > limit else { return }
+        let protectedIDs = Set(tasks.lazy.filter {
+            $0.waiting || $0.running || $0.id == self.selectedTaskId
+        }.map(\.id))
+        let budget = max(0, limit - protectedIDs.count)
+        var keep = protectedIDs
+        if budget > 0 {
+            for task in tasks.reversed() where !protectedIDs.contains(task.id) {
+                keep.insert(task.id)
+                if keep.count >= limit { break }
+            }
+        }
+        tasks.removeAll { !keep.contains($0.id) }
     }
 
     private func requestNotifications() {
@@ -898,34 +1034,39 @@ final class AppModel: ObservableObject {
         let samples: [(String, String, String, String, Int)] = [
             ("demo-1", "杨恒", "completed", "审批完成，已为原消息添加收到", 3),
             ("demo-2", "付家旺", "partial", "1 个 MR 已合并，另 1 个存在冲突", 2),
-            ("demo-3", "陈城", "queued", "等待处理", 1),
+            ("demo-3", "陈城", "queued", "待处理", 1),
             ("demo-4", "余传今", "discarded", "手动暂停期间已丢弃", 1)
         ]
         tasks = samples.enumerated().map { index, sample in
             let titles = ["优化订单合并后的库存回写", "补全出库取消回调处理", "调整仓库日志的查询条件"]
+            let processed = sample.2 == "completed" || sample.2 == "partial"
             let mrs: [[String: Any]] = (0..<sample.4).map { n in
                 let project = "erp/\(n == 0 ? "erp-core" : "erp-warehouse")"
+                let failed = sample.2 == "partial" && n == 1
+                let merged = sample.2 == "completed" || (sample.2 == "partial" && n == 0)
                 return ["key": "\(project)!\(60238 + index * 3 + n)",
                  "url": "https://git2.superboss.cc/\(project)/merge_requests/\(60238 + index * 3 + n)",
-                 "title": titles[n % titles.count], "status": sample.2 == "partial" && n == 1 ? "failed" : sample.2 == "completed" || sample.2 == "partial" ? "completed" : "waiting",
+                 "title": titles[n % titles.count], "status": failed ? "failed" : processed ? "completed" : "waiting",
                  "source_branch": "feature/inventory-writeback", "target_branch": "gray3/261008",
                  "changes_count": String(4 + n * 2), "commit_count": n + 2, "author": sample.1,
-                 "actor": "演示账号",
-                 "approvers": sample.2 == "completed" || sample.2 == "partial" ? ["杨恒", "演示账号"] : [],
-                 "approvals_known": sample.2 == "completed" || sample.2 == "partial",
-                 "approved_by_own": sample.2 == "completed" || sample.2 == "partial",
-                 "merged_by": sample.2 == "partial" && n == 1 ? "" : "演示账号",
-                 "merge_owner_known": !(sample.2 == "partial" && n == 1),
-                 "owned_merge": !(sample.2 == "partial" && n == 1),
-                 "elapsed": Double(6 + n * 2),
-                 "sha": "e42a78c", "approved": true,
-                 "error": sample.2 == "partial" && n == 1 ? "目标分支存在代码冲突，需要在 GitLab 中解决后重新提交请求。" : ""]
+                 "actor": processed ? "演示账号" : "",
+                 "approvers": processed ? [sample.1, "演示账号"] : [],
+                 "approvals_known": processed,
+                 "approved_by_own": processed,
+                 "merged_by": merged ? "演示账号" : "",
+                 "merge_owner_known": merged,
+                 "owned_merge": merged,
+                 "elapsed": processed ? Double(6 + n * 2) : 0,
+                 "sha": "e42a78c", "approved": processed,
+                 "error": failed ? "目标分支存在代码冲突，需要在 GitLab 中解决后重新提交请求。" : ""]
             }
             return ApprovalTask(["id": sample.0, "sender": sample.1,
                 "received_at": Date().timeIntervalSince1970 - Double(index * 720 + 80),
                 "status": sample.2, "content": "请帮忙处理这些 MR，谢谢。", "mrs": mrs,
                 "summary": sample.3, "received": sample.2 == "completed" || (sample.2 == "partial" && settings.receivedCondition == "any_owned_merge"),
-                "elapsed": 11.4, "approved_count": sample.4, "merged_count": sample.2 == "partial" ? 1 : sample.4])
+                "elapsed": processed ? 11.4 : 0,
+                "approved_count": processed ? sample.4 : 0,
+                "merged_count": sample.2 == "completed" ? sample.4 : (sample.2 == "partial" ? 1 : 0)])
         }
         selectedTaskId = tasks.first?.id
         queueCount = 1
@@ -943,7 +1084,7 @@ final class AppModel: ObservableObject {
         let id = UUID().uuidString
         tasks.insert(ApprovalTask(["id": id, "sender": "演示请求", "received_at": Date().timeIntervalSince1970,
             "status": shouldDiscard ? "discarded" : "queued", "content": "新增一条演示审批请求",
-            "summary": shouldDiscard ? "按当前策略直接丢弃" : "等待处理",
+            "summary": shouldDiscard ? "按当前策略直接丢弃" : "待处理",
             "mrs": [["key": "erp/erp-core!演示", "url": "", "title": "验证当前执行与消息处置策略", "status": "waiting"]]]), at: 0)
         selectedTaskId = id
         queueCount = tasks.filter(\.waiting).count
@@ -951,7 +1092,8 @@ final class AppModel: ObservableObject {
     }
 
     private func runDemoQueue() {
-        guard demoRun == nil, !paused, !(locked && !settings.processWhileLocked), isActive else { return }
+        guard demoQueueEnabled, demoRun == nil, !paused,
+              !(locked && !settings.processWhileLocked), isActive else { return }
         let runID = UUID()
         demoRunID = runID
         demoRun = Task { [weak self] in

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import pty
 import re
+import select
 import shlex
 import signal
 import subprocess
@@ -26,17 +27,23 @@ from version import application_version
 
 
 class AppGlab(GitLabHTTPClient):
-    def __init__(self, path, console, settings):
+    def __init__(self, path, console, settings, *, stop_event=None):
         super().__init__(
             path,
             console,
             settings["gitlab_host"],
             primary_token=settings["gitlab_token"],
             fallback_token=settings["fallback_token"],
+            stop_event=stop_event,
+            # The desktop worker is the only identity authority: it removes
+            # token environment variables for glab. Reading them in direct
+            # requests too would split one session across two accounts.
+            allow_env_tokens=False,
             command_timeout=settings["command_timeout_seconds"],
             retry_attempts=settings["max_attempts"],
             retry_delays=settings["retry_delays"],
         )
+        self._cache_lock = threading.Lock()
         self.commit_counts: dict[str, int] = {}
         self.details_cache = {}
 
@@ -54,28 +61,44 @@ class AppGlab(GitLabHTTPClient):
 
     def commit_count(self, ref, use_leader=False):
         count = super().commit_count(ref, use_leader)
-        self.commit_counts[ref.key] = count
+        with self._cache_lock:
+            self.commit_counts[ref.key] = count
         return count
 
     def details(self, ref, use_leader=False):
         details = super().details(ref, use_leader)
-        self.details_cache[ref.key] = details
+        with self._cache_lock:
+            self.details_cache[ref.key] = details
         return details
+
+    def cached_details(self, ref):
+        with self._cache_lock:
+            return self.details_cache.get(ref.key)
+
+    def cached_commit_count(self, ref):
+        with self._cache_lock:
+            return self.commit_counts.get(ref.key)
+
+    def clear_caches(self):
+        """Drop per-task display caches as one atomic unit."""
+        with self._cache_lock:
+            self.commit_counts.clear()
+            self.details_cache.clear()
 
 
 class AppDws(core.DwsClient):
-    def __init__(self, path, console, settings):
+    def __init__(self, path, console, settings, *, stop_event=None):
         super().__init__(
             path,
             console,
             settings["profile"] or None,
+            stop_event=stop_event,
             command_timeout=settings["command_timeout_seconds"],
             retry_attempts=settings["max_attempts"],
             retry_delays=settings["retry_delays"],
         )
         self.settings = settings
         self.gate = None
-        self.stop_event = None
 
     def _write(self, arguments, description):
         def operation():
@@ -118,6 +141,7 @@ class Controller:
         self.group_operation = threading.Lock()
         self.start_cancelled = threading.Event()
         self.quitting = threading.Event()
+        self.auth_lock = threading.Lock()
         self.auth_process = None
         self.auth_master = None
         self.instance_handle = None
@@ -157,7 +181,7 @@ class Controller:
                 if not path:
                     raise core.AutomationError(f"未找到 {component} 连接组件，请检查高级设置中的组件路径")
                 if service == "dingtalk":
-                    dws = AppDws(path, self.console, settings)
+                    dws = AppDws(path, self.console, settings, stop_event=self.quitting)
                     # Keep the original command error visible instead of converting
                     # network/component failures into an unrelated login prompt.
                     auth = dws.auth_status()
@@ -169,7 +193,7 @@ class Controller:
                     detail = auth.get("corp_name") or str(auth["corp_id"])
                     profile = f"{auth['corp_id']}:{auth['user_id']}"
                 else:
-                    identity = AppGlab(path, self.console, settings).identity()
+                    identity = AppGlab(path, self.console, settings, stop_event=self.quitting).identity()
                     name, detail, profile = identity.name, identity.username, settings["gitlab_host"]
                 self.events.send("identity", service=service, name=name, detail=detail,
                                  profile=profile, request_id=request_id)
@@ -200,7 +224,7 @@ class Controller:
         def inspect_dws():
             try:
                 self.check("dws", "钉钉连接组件", lambda: require(dws_path, "DWS"))
-                dws = AppDws(dws_path, self.console, settings)
+                dws = AppDws(dws_path, self.console, settings, stop_event=self.quitting)
                 auth = self.check(
                     "dws_auth",
                     "钉钉账号",
@@ -267,7 +291,7 @@ class Controller:
         def inspect_glab():
             try:
                 self.check("glab", "GitLab 连接组件", lambda: require(glab_path, "glab"))
-                glab = AppGlab(glab_path, self.console, settings)
+                glab = AppGlab(glab_path, self.console, settings, stop_event=self.quitting)
                 self.check(
                     "gitlab_api",
                     "GitLab 接口能力",
@@ -359,15 +383,18 @@ class Controller:
                 continue
             if args and Path(args[0]).name.startswith("python") and any(Path(a).name == "code_approval_listener.py" for a in args[1:]) and not any(a in args for a in ("--check", "--stop", "--status")):
                 raise core.AutomationError(f"桌面脚本仍在运行（PID {parts[0]}）。请先在原终端停止，再从跃鲤开始监听。")
+        folder = configuration.data_dir()
+        # The old descriptor-script lock only applies while the app still uses
+        # the legacy data directory. A custom LEAPKOI_DATA_DIR is independent,
+        # so a stale legacy file must not block it.
         legacy_lock = Path.home() / "Library/Application Support/ApprovalDesk/engine.lock"
-        if legacy_lock.exists():
+        if legacy_lock.exists() and legacy_lock.parent.resolve() != folder.resolve():
             with legacy_lock.open("r+") as legacy_handle:
                 try:
                     fcntl.flock(legacy_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     raise core.AutomationError("另一个跃鲤实例已经在监听")
                 fcntl.flock(legacy_handle.fileno(), fcntl.LOCK_UN)
-        folder = configuration.data_dir()
         folder.mkdir(parents=True, exist_ok=True)
         self.instance_handle = (folder / "engine.lock").open("a+")
         try:
@@ -434,7 +461,7 @@ class Controller:
         dws_path = executable("dws", settings)
         if not dws_path:
             raise core.AutomationError("未找到钉钉连接组件")
-        dws = AppDws(dws_path, self.console, settings)
+        dws = AppDws(dws_path, self.console, settings, stop_event=self.quitting)
         core.ensure_dws_authentication(dws, console=self.console, allow_setup=False)
         groups = dws.search_groups(query)
         self.events.send("groups", kind=kind, profile=dws.profile, request_id=request_id,
@@ -445,7 +472,8 @@ class Controller:
         if not path:
             raise core.AutomationError("未找到钉钉连接组件")
         result = core.run_read_command([path, "profile", "list", "--format", "json"],
-                                       console=self.console, description="读取钉钉账号列表")
+                                       console=self.console, description="读取钉钉账号列表",
+                                       stop_event=self.quitting)
         payload = core.parse_json_output(result, "读取钉钉账号列表")
         if not isinstance(payload, dict) or payload.get("success") is not True:
             raise core.AutomationError("暂时无法读取钉钉账号列表")
@@ -453,6 +481,45 @@ class Controller:
             "id": item.get("profile", ""), "name": item.get("userName", ""),
             "organization": item.get("corpName", ""), "current": item.get("isCurrent", False),
         } for item in payload.get("profiles", [])])
+
+    def _auth_session(self):
+        with self.auth_lock:
+            return self.auth_process, self.auth_master
+
+    def _terminate_auth(self):
+        """Stop the whole login process group, not only its leader."""
+        process, _master = self._auth_session()
+        if process is None or process.poll() is not None:
+            return
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            try:
+                process.terminate()
+            except OSError:
+                pass
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+
+    def write_auth_input(self, text):
+        with self.auth_lock:
+            master = self.auth_master
+            process = self.auth_process
+        if master is None or process is None or process.poll() is not None:
+            return
+        try:
+            os.write(master, str(text).encode())
+        except OSError:
+            # The login process exited between the poll and the write.
+            pass
 
     def login(self, service):
         if self.runtime:
@@ -464,32 +531,67 @@ class Controller:
             command = [path, "auth", "login", "--recommend"]
         else:
             host = self.settings["gitlab_host"]
+            # Let glab use the system keychain; forcing plaintext storage put a
+            # long-lived GitLab token in a world-readable config file.
             command = [path, "auth", "login", "--hostname", host, "--web", "--api-host", host,
                        "--ssh-hostname", host, "--git-protocol", "https", "--api-protocol", "https",
-                       "--container-registry-domains", host, "--insecure-storage"]
+                       "--container-registry-domains", host]
         master, slave = pty.openpty()
         env = os.environ.copy()
         env.update(TERM="dumb", NO_COLOR="1")
-        self.auth_master = master
         self.events.send("auth", status="running", service=service)
+        process = None
         try:
-            self.auth_process = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True)
-            os.close(slave)
-            while True:
+            try:
+                process = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave,
+                                           env=env, start_new_session=True)
+            except OSError as error:
+                raise core.AutomationError(f"登录组件无法启动：{error}") from error
+            finally:
+                os.close(slave)
+            with self.auth_lock:
+                self.auth_process = process
+                self.auth_master = master
+            os.set_blocking(master, False)
+            stream_open = True
+            while stream_open:
+                if self.quitting.is_set():
+                    self._terminate_auth()
+                    stream_open = False
+                    break
                 try:
-                    chunk = os.read(master, 4096)
+                    ready, _, _ = select.select([master], [], [], 0.2)
                 except OSError:
                     break
-                if not chunk:
+                if ready:
+                    try:
+                        chunk = os.read(master, 4096)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    self.events.send("auth_output", text=core.ANSI_ESCAPE_RE.sub("", chunk.decode("utf-8", "replace")))
+                elif process.poll() is not None:
+                    # The child is gone and nothing is buffered. Waiting for a
+                    # grandchild to close the PTY could hang forever.
                     break
-                self.events.send("auth_output", text=core.ANSI_ESCAPE_RE.sub("", chunk.decode("utf-8", "replace")))
-            code = self.auth_process.wait()
+            code = process.wait()
             self.events.send("auth", status="completed" if code == 0 else "failed", service=service,
                              message="授权完成，正在刷新当前账号" if code == 0 else "授权未完成，可查看详情；GitLab 也可以直接填写 Token")
         finally:
-            self.auth_process = None
-            self.auth_master = None
-            os.close(master)
+            if process is not None and process.poll() is None:
+                self._terminate_auth()
+            with self.auth_lock:
+                if self.auth_process is process:
+                    self.auth_process = None
+                if self.auth_master is master:
+                    self.auth_master = None
+            try:
+                os.close(master)
+            except OSError:
+                pass
 
     def dispatch(self, message):
         command = message.get("command")
@@ -522,11 +624,9 @@ class Controller:
                 count = 0
             self.events.send("command_ack", command=command, request_id=message.get("request_id"), count=count)
         elif command == "auth_input":
-            if self.auth_master is not None:
-                os.write(self.auth_master, str(message.get("text", "\n")).encode())
+            self.write_auth_input(message.get("text", "\n"))
         elif command == "cancel_auth":
-            if self.auth_process:
-                self.auth_process.terminate()
+            self._terminate_auth()
         elif command in ("accounts", "check", "start", "groups", "login", "profiles"):
             # Listening owns the main operation until it stops. Group lookup
             # is an independent read and must not wait for that session to end.
@@ -551,7 +651,9 @@ class Controller:
                     operation.release()
                     # The UI may immediately request profiles or auto-start next.
                     self.events.send("operation_finished", command=command, request_id=message.get("request_id"))
-            thread = threading.Thread(target=work, name=f"app-{command}", daemon=False)
+            # A command that is still waiting on an external CLI must not keep
+            # the whole desktop worker alive after the app has quit.
+            thread = threading.Thread(target=work, name=f"app-{command}", daemon=True)
             if command == "start": self.run_thread = thread
             thread.start()
         elif command == "shutdown":
@@ -560,8 +662,13 @@ class Controller:
     def shutdown(self):
         self.quitting.set()
         self.stop()
-        if self.auth_process:
-            self.auth_process.terminate()
+        self._terminate_auth()
+        thread = self.run_thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            # Give the listener a bounded window for an orderly teardown
+            # (stop the subscription, finish in-flight merges). The thread is
+            # a daemon, so a stuck external command cannot block app quit.
+            thread.join(timeout=6)
 
 
 def main():

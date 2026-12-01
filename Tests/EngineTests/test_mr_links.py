@@ -45,5 +45,38 @@ class MRLinkTests(unittest.TestCase):
                 client.api = Mock(return_value={"web_url": value})
                 self.assertEqual(client.details(core.parse_mr_url(self.legacy)).web_url, self.legacy)
 
+    def test_copied_tab_links_keep_the_merge_request_identity(self):
+        for suffix in ("diffs", "commits", "pipelines", "notes"):
+            with self.subTest(suffix=suffix):
+                url = f"{self.modern}/{suffix}"
+                ref = core.extract_mr_refs(f"请审批 {url}。")[0]
+                self.assertEqual(ref.key, "erp/erp-core!42")
+                self.assertEqual(ref.iid, 42)
+
+    def test_non_mr_gitlab_links_do_not_fail_a_valid_message(self):
+        content = (
+            "提交 https://git2.superboss.cc/erp/erp-core/-/commit/abc123 "
+            "与流水线 https://git2.superboss.cc/erp/erp-core/-/pipelines/9，"
+            f"请审批 {self.modern}。"
+        )
+        refs = core.extract_mr_refs(content)
+        self.assertEqual([ref.key for ref in refs], ["erp/erp-core!42"])
+
+    def test_malformed_mr_links_are_reported_as_errors(self):
+        with self.assertRaises(core.AutomationError):
+            core.extract_mr_refs(
+                "https://git2.superboss.cc/erp/erp-core/-/merge_requests/not-a-number"
+            )
+
+    def test_sensitive_values_are_redacted_from_error_details(self):
+        detail = (
+            "PRIVATE-TOKEN: glpat-abcdef Authorization: Bearer eyJhbGciOi "
+            "token=super-secret password: hunter2 glrt-123456"
+        )
+        cleaned = core.compact_error_detail(detail)
+        for secret in ("glpat-abcdef", "eyJhbGciOi", "super-secret", "hunter2", "glrt-123456"):
+            self.assertNotIn(secret, cleaned)
+        self.assertIn("[已隐藏敏感信息]", cleaned)
+
 
 if __name__ == "__main__": unittest.main()

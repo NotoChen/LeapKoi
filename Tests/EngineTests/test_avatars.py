@@ -100,6 +100,29 @@ class AvatarTests(unittest.TestCase):
             avatar_url("@" + nil_media),
         )
 
+    def test_media_url_uses_the_url_safe_alphabet(self):
+        # Standard base64 for [0, 0, 16, 31] with a nil suffix is "lQAAEB/A";
+        # a slash would split the media path into extra segments.
+        encoded = base64.b64encode(bytes([0x95, 0, 0, 16, 31, 0xC0])).decode().rstrip("=")
+        self.assertIn("/", encoded)
+        self.assertEqual(
+            avatar_url(encoded),
+            "https://static-legacy.dingtalk.com/media/lQAAEB_A_31_16.jpg_128x128.jpg",
+        )
+
+    def test_contact_search_is_memoized_for_repeated_sender_lookups(self):
+        contact = core.ContactCandidate("缓存成员", "employee", "cache-open-id", "", "", "")
+        dws = Mock()
+        dws.search_contacts.return_value = [
+            core.ContactCandidate("缓存成员", "cached.user", contact.open_dingtalk_id,
+                                  "开发", "极星-缓存成员", "极星"),
+        ]
+        first = resolve_sender_contact(dws, contact)
+        second = resolve_sender_contact(dws, contact)
+        self.assertEqual(first.user_id, "cached.user")
+        self.assertEqual(second.user_id, "cached.user")
+        dws.search_contacts.assert_called_once_with("缓存成员")
+
     def lookup(self, rows):
         dws = core.DwsClient("/fixture/dws", Mock(), "corp:account")
         result = subprocess.CompletedProcess([], 0, json.dumps({"success": True, "result": rows}), "")

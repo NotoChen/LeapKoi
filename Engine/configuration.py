@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import hashlib
 import shutil
+import time
 from pathlib import Path
 from typing import Any
 
@@ -123,10 +124,14 @@ def data_dir() -> Path:
     return Path(configured or Path.home() / "Library/Application Support/LeapKoi")
 
 
+STALE_COMPONENT_SECONDS = 7 * 24 * 60 * 60
+
+
 def stage_dws(source: Path) -> Path:
     """DWS expands native runtime sidecars next to itself; keep the .app immutable."""
     digest = hashlib.sha256(source.read_bytes()).hexdigest()[:16]
-    folder = data_dir() / "Components" / f"dws-{digest}"
+    components = data_dir() / "Components"
+    folder = components / f"dws-{digest}"
     folder.mkdir(parents=True, exist_ok=True)
     destination = folder / "dws"
     if not destination.exists():
@@ -140,4 +145,28 @@ def stage_dws(source: Path) -> Path:
             temporary.replace(destination)
         finally:
             temporary.unlink(missing_ok=True)
+    _prune_stale_components(components, folder)
     return destination
+
+
+def _prune_stale_components(components: Path, current: Path) -> None:
+    """Remove component trees left behind by older app versions.
+
+    Each staged DWS copy is large, so keeping every historical hash would grow
+    the data directory without bound. A grace period avoids racing a second
+    instance that is still starting with the previous build.
+    """
+    cutoff = time.time() - STALE_COMPONENT_SECONDS
+    try:
+        entries = list(components.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if entry == current or not entry.is_dir() or not entry.name.startswith("dws-"):
+            continue
+        try:
+            if entry.stat().st_mtime >= cutoff:
+                continue
+            shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            continue

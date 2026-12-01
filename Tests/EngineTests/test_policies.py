@@ -338,6 +338,19 @@ class PolicyTests(unittest.TestCase):
         self.engine.process.assert_not_called()
         self.assertEqual(self.dws.reads, [])
 
+    def test_queue_memo_is_registered_before_the_worker_can_finish(self):
+        runtime = self.runtime()
+        original_put = runtime.tasks.put_nowait
+
+        def finish_immediately(task):
+            original_put(task)
+            # What _worker does in its finally block as soon as it dequeues.
+            runtime.enqueued.pop(task.event_key, None)
+
+        with patch.object(runtime.tasks, "put_nowait", side_effect=finish_immediately):
+            runtime._handle_event(self.event())
+        self.assertNotIn("event-1", runtime.enqueued)
+
     def test_changing_disposition_does_not_delete_existing_queue(self):
         runtime = self.runtime()
         runtime._handle_event(self.event(1))

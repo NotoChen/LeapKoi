@@ -13,7 +13,10 @@ struct RenderPreviews {
         guard let appIcon = NSImage(contentsOf: appIconURL) else {
             throw NSError(domain: "Previews", code: 8, userInfo: [NSLocalizedDescriptionKey: "App icon missing"])
         }
-        let model = AppModel(configURL: output.appendingPathComponent("preview-settings.json"), demo: true)
+        // Keep the demo queue still while previews render, so every screenshot
+        // shows the same request states instead of advancing between captures.
+        let model = AppModel(configURL: output.appendingPathComponent("preview-settings.json"),
+                             demo: true, demoQueue: false)
         // An optional read-only probe supplies an actual sender/avatar for
         // visual verification. It is never bundled with the application.
         var avatarProbe: [String: Any] = [:]
@@ -41,7 +44,7 @@ struct RenderPreviews {
             model.applyAppearance()
             try render(IconFamilyPreview(appIcon: appIcon), size: NSSize(width: 700, height: 330),
                        to: output.appendingPathComponent("icon-family-\(mode).png"))
-            try render(MainView().environmentObject(model).tint(.brand), size: NSSize(width: 1180, height: 780),
+            try render(MainView().environmentObject(model).environmentObject(model.logStore).tint(.brand), size: NSSize(width: 1180, height: 780),
                        to: output.appendingPathComponent("workspace-\(mode).png"))
             for pane in SettingsPane.allCases {
                 try renderSettings(model, pane: pane,
@@ -52,19 +55,22 @@ struct RenderPreviews {
             guard let currentGroup = model.groupOptions.first else { throw NSError(domain: "Previews", code: 7) }
             model.selectGroup(currentGroup)
             precondition(!model.connectionNeedsRestart)
-            try renderSettings(model, pane: .sources,
+            try renderSettings(model, pane: .source,
                                to: output.appendingPathComponent("settings-sources-unchanged-\(mode).png"))
             model.settings = originalSettings
             model.beginGroupSearch(kind: "approval", query: "审批群（新选择示例）")
             guard let group = model.groupOptions.first else { throw NSError(domain: "Previews", code: 7) }
             model.selectGroup(group)
             precondition(model.connectionNeedsRestart)
-            try renderSettings(model, pane: .sources,
+            try renderSettings(model, pane: .source,
                                to: output.appendingPathComponent("settings-sources-pending-\(mode).png"))
             model.settings = originalSettings
             model.selectedTaskId = "demo-2"
-            try render(MainView().environmentObject(model).tint(.brand), size: NSSize(width: 1020, height: 640),
+            try render(MainView().environmentObject(model).environmentObject(model.logStore).tint(.brand), size: NSSize(width: 1020, height: 640),
                        to: output.appendingPathComponent("workspace-partial-\(mode).png"))
+            model.selectedTaskId = "demo-3"
+            try render(MainView().environmentObject(model).environmentObject(model.logStore).tint(.brand), size: NSSize(width: 1180, height: 780),
+                       to: output.appendingPathComponent("workspace-waiting-\(mode).png"))
             let mergedTask = ApprovalTask(["id": "merge-confirmed-preview", "sender": "测试成员", "status": "completed",
                                           "summary": "1 个 MR，审批 1 个，已合并 1 个", "merged_count": 1,
                                           "mrs": [["key": "erp/example!42", "title": "合并状态重新核验（演示）",
@@ -74,16 +80,36 @@ struct RenderPreviews {
                                                    "owned_merge": false, "approved": true, "elapsed": 2.4]]])
             model.tasks.insert(mergedTask, at: 0)
             model.selectedTaskId = mergedTask.id
-            try render(MainView().environmentObject(model).tint(.brand), size: NSSize(width: 1180, height: 780),
+            try render(MainView().environmentObject(model).environmentObject(model.logStore).tint(.brand), size: NSSize(width: 1180, height: 780),
                        to: output.appendingPathComponent("workspace-merge-confirmed-\(mode).png"))
-            try render(MenuPanel().environmentObject(model).tint(.brand), size: NSSize(width: 315, height: 250),
+            model.tasks.removeAll { $0.id == mergedTask.id }
+            let menuBackdrop = mode == "dark"
+                ? Color(nsColor: NSColor(srgbRed: 0.055, green: 0.055, blue: 0.06, alpha: 1))
+                : Color(nsColor: NSColor(srgbRed: 0.90, green: 0.895, blue: 0.88, alpha: 1))
+            let menuPreview = ZStack {
+                menuBackdrop
+                DataMenuPanel()
+                    .environmentObject(model)
+                    .tint(.brand)
+                    .padding(12)
+            }
+            try render(menuPreview, size: NSSize(width: 384, height: 500),
                        to: output.appendingPathComponent("menubar-\(mode).png"))
             model.tasks = []; model.checks = []; model.queueCount = 0; model.status = "idle"; model.connected = false
-            try render(MainView().environmentObject(model).tint(.brand), size: NSSize(width: 1180, height: 780),
+            try render(MainView().environmentObject(model).environmentObject(model.logStore).tint(.brand), size: NSSize(width: 1180, height: 780),
                        to: output.appendingPathComponent("workspace-empty-\(mode).png"))
+            model.status = "paused"; model.paused = true; model.connected = true
+            try render(MainView().environmentObject(model).environmentObject(model.logStore).tint(.brand), size: NSSize(width: 1180, height: 780),
+                       to: output.appendingPathComponent("workspace-paused-\(mode).png"))
+            model.status = "error"; model.paused = false; model.connected = false
+            model.errorMessage = "无法解析 GitLab 地址：git2.superboss.cc；DNS 查询超时，请检查网络或 VPN 连接"
+            try render(MainView().environmentObject(model).environmentObject(model.logStore).tint(.brand), size: NSSize(width: 1180, height: 780),
+                       to: output.appendingPathComponent("workspace-error-\(mode).png"))
+            model.errorMessage = nil
+            model.status = "idle"
             for state in [AccountStatus.checking, .error] {
                 model.dingtalkAccount = AccountConnection(status: state, detail: state == .error ? "钉钉登录已失效，请重新登录后刷新账号。" : "")
-                try renderSettings(model, pane: .accounts,
+                try renderSettings(model, pane: .source,
                                    to: output.appendingPathComponent("settings-accounts-\(state.rawValue)-\(mode).png"))
             }
             model.searchingGroups = false
@@ -92,10 +118,10 @@ struct RenderPreviews {
                 GroupOption(id: "demo-group-1", title: "审批群（演示）", count: 9),
                 GroupOption(id: "demo-group-2", title: "审批群（演示）", count: 16)
             ]
-            try render(GroupPickerSheet().environmentObject(model).tint(.primary), size: NSSize(width: 520, height: 380),
+            try render(GroupPickerSheet().environmentObject(model).tint(.brand), size: NSSize(width: 520, height: 400),
                        to: output.appendingPathComponent("group-picker-\(mode).png"))
         }
-        print("Rendered 34 native view previews to \(output.path)")
+        print("Rendered native view previews to \(output.path)")
     }
 
     @MainActor static func renderSettings(_ model: AppModel, pane: SettingsPane, to url: URL) throws {

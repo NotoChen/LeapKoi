@@ -25,6 +25,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         if #unavailable(macOS 15), model?.settings.showWorkbenchOnLaunch != true {
             NSApp.hide(nil)
         }
+        // Development aid: open the workbench without touching the menu bar,
+        // so the data panel can be inspected while running from a terminal.
+        if ProcessInfo.processInfo.environment["LEAPKOI_DEBUG_OPEN_WINDOW"] == "1" {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+                guard let self else { return }
+                NSApp.unhide(nil)
+                self.model?.openMainWindow?()
+                NSRunningApplication.current.activate(options: [.activateAllWindows])
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { false }
     func applicationShouldSaveSecureApplicationState(_ app: NSApplication) -> Bool { false }
@@ -56,7 +67,7 @@ struct LeapKoiApp: App {
     var body: some Scene {
         launchControlledWorkbench
         MenuBarExtra {
-            MenuPanel().environmentObject(model).tint(.primary)
+            DataMenuPanel().environmentObject(model).tint(Koi.ink)
         } label: {
             MenuBarIcon().environmentObject(model)
         }
@@ -77,7 +88,7 @@ struct LeapKoiApp: App {
 
     private var workbench: some Scene {
         Window("跃鲤", id: "main") {
-            MainView().environmentObject(model).tint(.primary)
+            MainView().environmentObject(model).environmentObject(model.logStore).tint(Koi.ink)
         }
         .defaultSize(width: 1180, height: 780)
         .windowResizability(.contentMinSize)

@@ -14,19 +14,27 @@ struct DebouncedTextField: View {
     @State private var commitTask: Task<Void, Never>?
     @State private var revealed = false
     @State private var editID = UUID()
+    @FocusState private var focused: Bool
 
     var body: some View {
         HStack(spacing: 6) {
             field
-                .textFieldStyle(.roundedBorder)
+                .textFieldStyle(.plain)
                 .font(.system(size: fontSize, design: monospaced ? .monospaced : .default))
-                .frame(width: width)
+                .foregroundStyle(Koi.ink)
+                .focused($focused)
+                .padding(.horizontal, 8)
+                .frame(width: width, height: 28, alignment: .leading)
+                .background(Koi.surface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(focused ? Koi.focus : Koi.line, lineWidth: focused ? 1 : 0.8))
             if secure {
                 Button { revealed.toggle() } label: {
                     Image(systemName: revealed ? "eye.slash" : "eye")
+                        .font(.system(size: 9, weight: .medium))
                 }
-                .buttonStyle(.borderless)
-                .foregroundStyle(.secondary)
+                .koiIconButton(size: 26)
+                .foregroundStyle(Koi.ink2)
                 .accessibilityLabel(revealed ? "隐藏 Token" : "显示 Token")
                 .help(revealed ? "隐藏 Token" : "显示 Token")
             }

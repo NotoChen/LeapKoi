@@ -1,5 +1,4 @@
 import Foundation
-import SwiftUI
 
 struct AppSettings: Codable, Equatable {
     static let currentSchemaVersion = 1
@@ -68,6 +67,17 @@ struct AppSettings: Codable, Equatable {
     }
     static func load(from url: URL) throws -> AppSettings {
         guard FileManager.default.fileExists(atPath: url.path) else { return AppSettings() }
+        // Older builds created a world-readable settings.json. Tighten existing
+        // installs on read as well as on save, so the tokens are protected
+        // before the next configuration change.
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: 0o700],
+            ofItemAtPath: url.deletingLastPathComponent().path
+        )
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: 0o600],
+            ofItemAtPath: url.path
+        )
         let source = try JSONSerialization.jsonObject(with: Data(contentsOf: url))
         guard let dictionary = source as? [String: Any] else {
             throw NSError(domain: "LeapKoi", code: 1, userInfo: [NSLocalizedDescriptionKey: "配置文件需要是 JSON 对象"])
@@ -94,10 +104,16 @@ struct AppSettings: Codable, Equatable {
         if let issue = validationIssue {
             throw NSError(domain: "LeapKoi", code: 2, userInfo: [NSLocalizedDescriptionKey: issue])
         }
-        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let manager = FileManager.default
+        let folder = url.deletingLastPathComponent()
+        try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        // The settings file contains GitLab tokens. Keep it private to this
+        // account instead of relying on the process umask.
+        try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
         var normalized = self
         normalized.gitlabHost = Self.normalizedGitlabHost(gitlabHost) ?? gitlabHost
         try Self.encoder.encode(normalized).write(to: url, options: .atomic)
+        try? manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
     var validationIssue: String? {
         if schemaVersion != AppSettings.currentSchemaVersion { return "配置版本与当前应用不一致" }
@@ -325,6 +341,11 @@ struct ApprovalTask: Identifiable, Equatable {
     var resolvedMRSummaries: [String] {
         mrs.isEmpty ? mrSummaries : mrs.map(\.resultSummary)
     }
+    var mrCount: Int { mrs.isEmpty ? mrSummaries.count : mrs.count }
+    var mrCountText: String {
+        if mrCount > 0 { return "\(mrCount) 个 MR" }
+        return waiting || running ? "等待解析" : "0 个 MR"
+    }
 }
 
 struct ActivityLog: Identifiable {
@@ -357,54 +378,152 @@ struct ProfileOption: Identifiable {
 }
 
 enum TaskFilter: String, CaseIterable, Identifiable {
-    case all, queued, completed
+    case all, swimming, stuck, completed
     var id: String { rawValue }
     var title: String {
-        switch self { case .all: "全部请求"; case .queued: "待处理"; case .completed: "已完成" }
+        switch self { case .all: "全部请求"; case .swimming: "进行中"; case .stuck: "异常"; case .completed: "已结束" }
+    }
+    var shortTitle: String {
+        switch self { case .all: "全部"; case .swimming: "进行中"; case .stuck: "异常"; case .completed: "已结束" }
     }
     var icon: String {
-        switch self { case .all: "tray.full"; case .queued: "clock"; case .completed: "checkmark.circle" }
+        switch self { case .all: "tray.full"; case .swimming: "arrow.triangle.2.circlepath"; case .stuck: "exclamationmark.triangle"; case .completed: "checkmark.circle" }
     }
     func includes(_ task: ApprovalTask) -> Bool {
         switch self {
         case .all: true
-        case .queued: task.waiting || task.running
-        case .completed: ["completed", "partial"].contains(task.status)
+        case .swimming: task.waiting || task.running
+        case .stuck: task.needsAttention
+        case .completed: !task.waiting && !task.running
         }
     }
+}
+
+enum TaskLane: String, CaseIterable, Identifiable {
+    case stuck, waiting, running, passed, skipped
+    var id: String { rawValue }
+    var title: String {
+        switch self { case .stuck: "异常"; case .waiting: "待处理"; case .running: "处理中"; case .passed: "已完成"; case .skipped: "已跳过" }
+    }
+    func includes(_ task: ApprovalTask) -> Bool { task.lane == self }
 }
 
 func statusTitle(_ status: String) -> String {
     ["idle": "尚未监听", "ready": "准备就绪", "checking": "正在检查", "starting": "正在连接",
      "listening": "正在监听", "paused": "已手动暂停", "locked": "等待解锁", "reconnecting": "正在重连",
-     "stopping": "正在停止", "stopped": "已停止", "error": "连接异常", "queued": "等待处理",
+     "stopping": "正在停止", "stopped": "已停止", "error": "连接异常", "queued": "待处理",
      "running": "处理中", "completed": "已完成", "partial": "部分完成", "failed": "处理失败",
-     "discarded": "已跳过", "invalid": "消息无效", "waiting": "等待开始", "preflight": "检查 MR",
+     "discarded": "已跳过", "invalid": "消息无效", "waiting": "待处理", "preflight": "检查 MR",
      "approving": "正在审批", "merging": "正在合并"][status] ?? status
 }
 
-extension Color {
-    static let ink = Color(nsColor: NSColor(name: "LeapKoiInk") { appearance in
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(white: 0.94, alpha: 1)
-            : NSColor(white: 0.12, alpha: 1)
-    })
-    static let action = Color(nsColor: NSColor(name: "LeapKoiAction") { appearance in
-        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            ? NSColor(white: 0.88, alpha: 1)
-            : NSColor(white: 0.19, alpha: 1)
-    })
-    static let brand = Color.ink
-    static let canvas = Color(nsColor: .windowBackgroundColor)
-    static let surface = Color(nsColor: .controlBackgroundColor)
-    static let subtle = Color.primary.opacity(0.035)
+extension MRItem {
+    var phase: Int {
+        switch status {
+        case "completed": 3
+        case "preflight": 0
+        case "approving": 1
+        case "merging": 2
+        case "failed":
+            switch stage {
+            case "approval": 1
+            case "merge": 2
+            default:
+                // Older engine events sometimes omit the stage. The facts that
+                // GitLab already returned tell us which gate actually failed.
+                if !mergedBy.isEmpty || mergeOwnerKnown || ownedMerge { 2 }
+                else if approved { 2 }
+                else if approvalsKnown { 1 }
+                else { 0 }
+            }
+        default: -1
+        }
+    }
+
+    var mergeFailureText: String {
+        let detail = error.lowercased()
+        if error.contains("冲突") || detail.contains("conflict") || error.contains("不可合并") {
+            return "合并冲突"
+        }
+        return "合并失败"
+    }
+
+    var flowStatusText: String {
+        switch status {
+        case "completed": "已完成"
+        case "failed":
+            switch stage { case "preflight": "检查失败"; case "approval": "审批失败"; case "merge": mergeFailureText; default: "处理失败" }
+        case "preflight": "检查中"
+        case "approving": "审批中"
+        case "merging": "合并中"
+        case "waiting": "待处理"
+        default: statusTitle(status)
+        }
+    }
 }
 
-func statusColor(_ status: String) -> Color {
-    if status == "completed" { return .primary.opacity(0.72) }
-    if ["listening", "ready"].contains(status) { return .blue }
-    if ["failed", "error", "invalid"].contains(status) { return .red }
-    if ["partial", "paused", "locked", "reconnecting"].contains(status) { return .orange }
-    if ["running", "preflight", "approving", "merging", "starting", "checking"].contains(status) { return .blue }
-    return .secondary
+extension ApprovalTask {
+    var needsAttention: Bool { ["failed", "partial", "invalid", "error", "stopped"].contains(status) }
+    var isSwimming: Bool { waiting || running }
+    var isPassed: Bool { status == "completed" }
+    var isSkipped: Bool { status == "discarded" }
+    var lane: TaskLane {
+        if needsAttention { return .stuck }
+        if waiting { return .waiting }
+        if running { return .running }
+        if isPassed { return .passed }
+        return .skipped
+    }
+    var failureIndex: Int? {
+        guard let failed = mrs.first(where: { $0.status == "failed" }) else { return nil }
+        switch failed.stage {
+        case "preflight": return 0
+        case "approval": return 1
+        case "merge": return 2
+        default: return failed.phase >= 0 ? failed.phase : nil
+        }
+    }
+    var phase: Int {
+        if status == "completed" { return 3 }
+        if status == "failed" || status == "partial" {
+            let values = mrs.map(\.phase)
+            if let best = values.max(), best >= 0 { return best }
+            return status == "failed" ? 0 : 2
+        }
+        if status == "running" {
+            return max(0, mrs.map(\.phase).max() ?? 0)
+        }
+        return -1
+    }
+    var mergeFailureLabel: String {
+        let failed = mrs.first { $0.status == "failed" && $0.stage == "merge" }
+            ?? mrs.first { $0.status == "failed" && $0.phase == 2 }
+        return failed?.mergeFailureText ?? "合并失败"
+    }
+
+    var flowStatusText: String {
+        switch status {
+        case "completed": return "已完成"
+        case "partial":
+            switch failureIndex {
+            case 0: return "检查失败"
+            case 1: return "审批失败"
+            case 2: return mergeFailureLabel
+            default: return "部分完成"
+            }
+        case "failed":
+            switch failureIndex {
+            case 0: return "检查失败"
+            case 1: return "审批失败"
+            case 2: return mergeFailureLabel
+            default: return "处理失败"
+            }
+        case "discarded": return "已跳过"
+        case "invalid": return "消息无效"
+        case "stopped": return "已停止"
+        case "running": return "处理中"
+        case "queued", "waiting": return "待处理"
+        default: return statusTitle(status)
+        }
+    }
 }

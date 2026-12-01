@@ -18,7 +18,7 @@ docs/previews/*
 !docs/previews/icon-family-dark.png
 !docs/previews/menubar-light.png
 !docs/previews/menubar-dark.png
-!docs/previews/settings-sources-light.png
-!docs/previews/settings-sources-dark.png
-!docs/previews/settings-execution-light.png
-!docs/previews/settings-execution-dark.png
+!docs/previews/settings-source-light.png
+!docs/previews/settings-source-dark.png
+!docs/previews/settings-gate-light.png
+!docs/previews/settings-gate-dark.png

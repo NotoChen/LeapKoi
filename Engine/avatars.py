@@ -8,12 +8,52 @@ import threading
 import time
 from typing import Any, Callable, Mapping
 from urllib.parse import urlencode, urlsplit
+import weakref
 
 import listener_core as core
 
 AVATAR_HOST_SUFFIXES = ("dingtalk.com", "alicdn.com")
 GITLAB_AVATAR_HOST_SUFFIXES = ("gravatar.com",)
 AVATAR_FAILURE_TTL_SECONDS = 60
+AVATAR_CACHE_LIMIT = 512
+CONTACT_CACHE_SECONDS = 300
+CONTACT_CACHE_LIMIT = 256
+
+_contact_cache_lock = threading.Lock()
+_contact_cache: "weakref.WeakKeyDictionary[Any, dict[tuple[str, str], tuple[float, tuple[core.ContactCandidate, ...]]]]" = weakref.WeakKeyDictionary()
+
+
+def _search_contacts(
+    dws: core.DwsClient,
+    contact: core.ContactCandidate,
+) -> tuple[core.ContactCandidate, ...] | None:
+    """Search once per sender for both the avatar and the GitLab fallback.
+
+    DWS name search is the expensive part of sender resolution, and both
+    lookups need exactly the same result. A short TTL keeps renamed or newly
+    admitted members visible without repeating the call for every task.
+    """
+    key = (contact.name, contact.open_dingtalk_id or "")
+    now = time.monotonic()
+    with _contact_cache_lock:
+        bucket = _contact_cache.get(dws)
+        entry = bucket.get(key) if bucket else None
+        if entry is not None and entry[0] > now:
+            return entry[1]
+    try:
+        contacts = tuple(dws.search_contacts(contact.name))
+    except core.AutomationError:
+        return None
+    with _contact_cache_lock:
+        bucket = _contact_cache.get(dws)
+        if bucket is None:
+            bucket = {}
+            _contact_cache[dws] = bucket
+        bucket.pop(key, None)
+        bucket[key] = (now + CONTACT_CACHE_SECONDS, contacts)
+        while len(bucket) > CONTACT_CACHE_LIMIT:
+            bucket.pop(next(iter(bucket)))
+    return contacts
 
 
 def allowed_avatar_url(value: str) -> bool:
@@ -146,7 +186,11 @@ def avatar_url(value: object) -> str:
     extension = {0: "jpg", 2: "png"}.get(values[0])
     if extension is None:
         return ""
-    return f"https://static-legacy.dingtalk.com/media/{encoded}_{width}_{height}.{extension}_128x128.jpg"
+    # Regular base64 can contain "/" and "+"; "/" would split the media path
+    # into extra segments. The static endpoint accepts the URL-safe alphabet,
+    # which is also what DWS itself emits.
+    media = encoded.replace("+", "-").replace("/", "_")
+    return f"https://static-legacy.dingtalk.com/media/{media}_{width}_{height}.{extension}_128x128.jpg"
 
 
 def resolve_sender_contact(
@@ -156,9 +200,8 @@ def resolve_sender_contact(
     """Resolve the sender's employee record (userId) by exact open id."""
     if not contact.open_dingtalk_id:
         return contact
-    try:
-        contacts = dws.search_contacts(contact.name)
-    except core.AutomationError:
+    contacts = _search_contacts(dws, contact)
+    if contacts is None:
         return contact
     for candidate in contacts:
         if candidate.open_dingtalk_id == contact.open_dingtalk_id:
@@ -173,10 +216,7 @@ def lookup_sender_avatar(dws: core.DwsClient, contact: core.ContactCandidate) ->
     if not contact.open_dingtalk_id:
         return ""
     resolved_contact = contact
-    try:
-        contacts = dws.search_contacts(contact.name)
-    except core.AutomationError:
-        contacts = []
+    contacts = _search_contacts(dws, contact) or ()
     exact_contacts = [
         candidate
         for candidate in contacts
@@ -353,12 +393,18 @@ class SenderAvatars:
             url, expires = self.cache.get(sender_id, ("", 0))
             return url if expires > time.monotonic() else ""
 
+    def _store_locked(self, sender_id: str, url: str, expires: float) -> None:
+        self.cache.pop(sender_id, None)
+        self.cache[sender_id] = (url, expires)
+        while len(self.cache) > AVATAR_CACHE_LIMIT:
+            self.cache.pop(next(iter(self.cache)))
+
     def remember(self, sender_id: str, url: str) -> None:
         if not sender_id or not url:
             return
         with self.lock:
             if not self.closed:
-                self.cache[sender_id] = (url, float("inf"))
+                self._store_locked(sender_id, url, float("inf"))
 
     def request(self, contact: core.ContactCandidate, task_id: str) -> None:
         sender_id = contact.open_dingtalk_id
@@ -389,7 +435,8 @@ class SenderAvatars:
             # Successful addresses last for this listening session. Missing or
             # failed lookups can be retried by a later request without waiting
             # for a long negative-cache window.
-            self.cache[sender_id] = (
+            self._store_locked(
+                sender_id,
                 url,
                 float("inf") if url else time.monotonic() + AVATAR_FAILURE_TTL_SECONDS,
             )
