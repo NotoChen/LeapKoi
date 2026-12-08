@@ -6,7 +6,7 @@ struct DebouncedTextField: View {
     let placeholder: String
     @Binding var text: String
     var monospaced = false
-    var fontSize: CGFloat = 11
+    var fontSize: CGFloat = 11.5
     var width: CGFloat?
     var secure = false
 
@@ -31,7 +31,7 @@ struct DebouncedTextField: View {
             if secure {
                 Button { revealed.toggle() } label: {
                     Image(systemName: revealed ? "eye.slash" : "eye")
-                        .font(.system(size: 9, weight: .medium))
+                        .font(.system(size: 10, weight: .medium))
                 }
                 .koiIconButton(size: 26)
                 .foregroundStyle(Koi.ink2)
@@ -42,6 +42,9 @@ struct DebouncedTextField: View {
             .onAppear {
                 draft = text
                 PendingTextEdits.shared.register(id: editID, commit: commit)
+            }
+            .onChange(of: focused) { _, isFocused in
+                if !isFocused { commit() }
             }
             .onChange(of: text) { _, value in
                 guard value != draft else { return }

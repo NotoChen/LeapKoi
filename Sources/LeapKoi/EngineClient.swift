@@ -23,15 +23,28 @@ extension EngineConnection {
 }
 
 final class EngineClient: EngineConnection {
-    private var process: Process?
-    private var input: FileHandle?
+    private static let maxLineBytes = 4 * 1024 * 1024
+    private static let sensitivePattern = try? NSRegularExpression(
+        pattern: #"(?i)(?:glpat-|glrt-|gloas-|gldt-|glcbt-|glptt-|glsoat-|glffct-|glft-|"(?:access_token|refresh_token|gitlab_token|fallback_token|private[-_]token|token|password|secret|authorization)"\s*:\s*"[^"]*"|private-token\s*[:=]\s*|authorization\s*[:=]\s*(?:bearer\s+)?|bearer\s+|(?:token|password|secret)\s*[:=]\s*)[^\s,;\"']*"#
+    )
+
+    private let stateLock = NSLock()
+    private var _process: Process?
+    private var _input: FileHandle?
     private let inputQueue = DispatchQueue(label: "leapkoi.engine.input")
-    private let outputQueue = DispatchQueue(label: "leapkoi.engine.output")
-    private let errorQueue = DispatchQueue(label: "leapkoi.engine.errors")
-    private var buffer = Data()
-    private var errorBuffer = Data()
     var onEvent: (([String: Any]) -> Void)?
     var onExit: (() -> Void)?
+
+    private var process: Process? {
+        get { stateLock.withLock { _process } }
+        set { stateLock.withLock { _process = newValue } }
+    }
+
+    private var input: FileHandle? {
+        get { stateLock.withLock { _input } }
+        set { stateLock.withLock { _input = newValue } }
+    }
+
     var isRunning: Bool { process?.isRunning == true }
 
     func launch(dataDirectory: URL) throws {
@@ -39,8 +52,6 @@ final class EngineClient: EngineConnection {
         // The worker may close stdin while a queued write is in flight. A
         // default SIGPIPE would terminate the whole app.
         signal(SIGPIPE, SIG_IGN)
-        outputQueue.sync { buffer.removeAll(keepingCapacity: true) }
-        errorQueue.sync { errorBuffer.removeAll(keepingCapacity: true) }
         let resources = Bundle.main.resourceURL
         let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let root = resources.flatMap { FileManager.default.fileExists(atPath: $0.appendingPathComponent("Engine/worker.py").path) ? $0 : nil } ?? source
@@ -75,26 +86,38 @@ final class EngineClient: EngineConnection {
         let readers = DispatchGroup()
         readers.enter()
         readers.enter()
+        // Dedicated per-launch queues prevent a stalled reader from a previous
+        // worker (e.g. inherited by a grandchild) from ever blocking launch().
+        let launchID = UUID().uuidString.prefix(8)
+        let stdoutQueue = DispatchQueue(label: "leapkoi.engine.output.\(launchID)")
+        let stderrQueue = DispatchQueue(label: "leapkoi.engine.errors.\(launchID)")
+
         func startReaders() {
-            outputQueue.async { [weak self] in
+            stdoutQueue.async { [weak self] in
                 defer { readers.leave() }
+                var buffer = Data()
+                var overflowed = false
                 while true {
-                    // availableData returns as soon as the pipe has bytes.
-                    // readData(ofLength:) waits for the full length or EOF,
-                    // which delayed every engine event until exit.
                     let data = stdoutHandle.availableData
                     if data.isEmpty { break }
-                    self?.consume(data)
+                    self?.consumeStdout(data, into: &buffer, overflowed: &overflowed, from: child)
+                }
+                if !overflowed && !buffer.isEmpty {
+                    self?.dispatchStdoutLine(buffer, from: child)
                 }
             }
-            errorQueue.async { [weak self] in
+            stderrQueue.async { [weak self] in
                 defer { readers.leave() }
+                var errorBuffer = Data()
+                var overflowed = false
                 while true {
                     let data = stderrHandle.availableData
                     if data.isEmpty { break }
-                    self?.consumeError(data)
+                    self?.consumeStderr(data, into: &errorBuffer, overflowed: &overflowed, from: child)
                 }
-                self?.flushErrorBuffer()
+                if !overflowed && !errorBuffer.isEmpty {
+                    self?.emitStderrLog(errorBuffer, from: child)
+                }
             }
         }
         child.terminationHandler = { [weak self] finished in
@@ -111,85 +134,168 @@ final class EngineClient: EngineConnection {
                 }
             }
         }
-        process = child
-        input = stdin.fileHandleForWriting
+        stateLock.withLock {
+            _process = child
+            _input = stdin.fileHandleForWriting
+        }
         do {
             try child.run()
         } catch {
-            input = nil
-            process = nil
+            stateLock.withLock {
+                _input = nil
+                _process = nil
+            }
             try? stdin.fileHandleForWriting.close()
             throw error
         }
         startReaders()
     }
 
-    private func consume(_ data: Data) {
+    private func consumeStdout(_ data: Data, into buffer: inout Data, overflowed: inout Bool, from child: Process) {
+        if overflowed {
+            if let newline = data.firstIndex(of: 10) {
+                overflowed = false
+                let remainder = data[(newline + 1)...]
+                if !remainder.isEmpty {
+                    consumeStdout(Data(remainder), into: &buffer, overflowed: &overflowed, from: child)
+                }
+            }
+            return
+        }
         buffer.append(data)
-        while let index = buffer.firstIndex(of: 10) {
-            let line = Data(buffer[..<index])
-            buffer.removeSubrange(...index)
-            guard let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
-            DispatchQueue.main.async { [weak self] in self?.onEvent?(event) }
+        var cursor = buffer.startIndex
+        while let newline = buffer[cursor...].firstIndex(of: 10) {
+            let line = Data(buffer[cursor..<newline])
+            cursor = newline + 1
+            dispatchStdoutLine(line, from: child)
+        }
+        if cursor > buffer.startIndex {
+            buffer = Data(buffer[cursor...])
+        }
+        if buffer.count > Self.maxLineBytes {
+            buffer.removeAll(keepingCapacity: false)
+            overflowed = true
+            emitStderrLog(Data("执行引擎输出单行超过 4MB 上限，已丢弃异常帧".utf8), from: child)
         }
     }
 
-    private func consumeError(_ data: Data) {
+    private func dispatchStdoutLine(_ line: Data, from child: Process) {
+        guard !line.isEmpty else { return }
+        guard let event = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+            let preview = Self.redact(String(decoding: line.prefix(200), as: UTF8.self))
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.process === child else { return }
+                self.onEvent?(["type": "log", "level": "warning", "message": "忽略无法解析的引擎事件：\(preview)"])
+            }
+            return
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.process === child else { return }
+            self.onEvent?(event)
+        }
+    }
+
+    private func consumeStderr(_ data: Data, into errorBuffer: inout Data, overflowed: inout Bool, from child: Process) {
+        if overflowed {
+            if let newline = data.firstIndex(of: 10) {
+                overflowed = false
+                let remainder = data[(newline + 1)...]
+                if !remainder.isEmpty {
+                    consumeStderr(Data(remainder), into: &errorBuffer, overflowed: &overflowed, from: child)
+                }
+            }
+            return
+        }
         errorBuffer.append(data)
-        while let index = errorBuffer.firstIndex(of: 10) {
-            let line = Data(errorBuffer[..<index])
-            errorBuffer.removeSubrange(...index)
-            emitLog(line)
+        var cursor = errorBuffer.startIndex
+        while let newline = errorBuffer[cursor...].firstIndex(of: 10) {
+            let line = Data(errorBuffer[cursor..<newline])
+            cursor = newline + 1
+            emitStderrLog(line, from: child)
+        }
+        if cursor > errorBuffer.startIndex {
+            errorBuffer = Data(errorBuffer[cursor...])
+        }
+        if errorBuffer.count > Self.maxLineBytes {
+            errorBuffer.removeAll(keepingCapacity: false)
+            overflowed = true
         }
     }
 
-    private func flushErrorBuffer() {
-        guard !errorBuffer.isEmpty else { return }
-        let rest = errorBuffer
-        errorBuffer.removeAll(keepingCapacity: true)
-        emitLog(rest)
-    }
-
-    private func emitLog(_ data: Data) {
-        let text = String(decoding: data, as: UTF8.self)
+    private func emitStderrLog(_ data: Data, from child: Process) {
+        let text = Self.redact(String(decoding: data, as: UTF8.self)).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         DispatchQueue.main.async { [weak self] in
-            self?.onEvent?(["type": "log", "level": "error", "message": text])
+            guard let self, self.process === child else { return }
+            self.onEvent?(["type": "log", "level": "error", "message": text])
         }
+    }
+
+    private static func redact(_ text: String) -> String {
+        guard let regex = sensitivePattern else { return text }
+        let range = NSRange(text.startIndex..., in: text)
+        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: "[已隐藏敏感信息]")
     }
 
     @discardableResult
     func send(_ command: String, settings: AppSettings? = nil, values: [String: Any] = [:]) -> Bool {
         var payload = values
         payload["command"] = command
-        if let settings { payload["settings"] = settings.dictionary() }
+        if let settings {
+            guard let encodedSettings = settings.encodedDictionary() else {
+                emitCommandError(command: command, requestId: values["request_id"],
+                                 message: "无法编码应用设置：\(command)")
+                return false
+            }
+            payload["settings"] = encodedSettings
+        }
         guard var data = try? JSONSerialization.data(withJSONObject: payload) else {
-            onEvent?(["type": "error", "command": command, "operation_rejected": true,
-                      "message": "无法编码执行引擎命令：\(command)"])
+            emitCommandError(command: command, requestId: values["request_id"],
+                             message: "无法编码执行引擎命令：\(command)")
             return false
         }
-        guard let handle = input else {
-            onEvent?(["type": "error", "command": command, "operation_rejected": true,
-                      "message": "执行引擎未运行"])
+        let (handle, currentProcess) = stateLock.withLock { (_input, _process) }
+        guard let handle else {
+            emitCommandError(command: command, requestId: values["request_id"],
+                             message: "执行引擎未运行")
             return false
         }
+        let requestId = values["request_id"]
         data.append(10)
         inputQueue.async { [weak self] in
             do {
                 try handle.write(contentsOf: data)
             } catch {
+                self?.stateLock.withLock {
+                    if self?._input === handle { self?._input = nil }
+                }
                 DispatchQueue.main.async {
-                    self?.onEvent?(["type": "error", "command": command, "operation_rejected": true,
-                                    "message": "无法连接执行引擎：\(error.localizedDescription)"])
+                    guard let self, self.process === currentProcess else { return }
+                    self.emitCommandError(command: command, requestId: requestId,
+                                          message: "无法连接执行引擎：\(error.localizedDescription)")
                 }
             }
         }
         return true
     }
 
+    private func emitCommandError(command: String, requestId: Any?, message: String) {
+        var event: [String: Any] = [
+            "type": "error",
+            "command": command,
+            "operation_rejected": true,
+            "message": message
+        ]
+        if let requestId { event["request_id"] = requestId }
+        onEvent?(event)
+    }
+
     func shutdown() {
-        let handle = input
-        input = nil
+        let handle = stateLock.withLock { () -> FileHandle? in
+            let current = _input
+            _input = nil
+            return current
+        }
         inputQueue.async {
             guard let handle else { return }
             var data = Data(#"{"command":"shutdown"}"#.utf8)

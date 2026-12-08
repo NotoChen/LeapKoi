@@ -75,36 +75,6 @@ struct KoiBackground: View {
     }
 }
 
-struct KoiPaperTone: View {
-    let color: Color
-
-    var body: some View {
-        color
-    }
-}
-
-struct PaperSurface: ViewModifier {
-    var radius: CGFloat = 12
-    var elevated = false
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-
-    func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        content
-            .background(Koi.surface, in: shape)
-            .overlay(shape.strokeBorder(Koi.line, lineWidth: 0.8))
-            .shadow(color: .black.opacity(scheme == .dark ? (reduceTransparency ? 0 : 0.22) : (elevated ? 0.07 : 0.03)),
-                    radius: elevated ? 20 : 8, x: 0, y: elevated ? 9 : 3)
-    }
-}
-
-extension View {
-    func paperSurface(radius: CGFloat = 12, elevated: Bool = false) -> some View {
-        modifier(PaperSurface(radius: radius, elevated: elevated))
-    }
-}
-
 struct KoiButtonStyle: ButtonStyle {
     var prominent = false
     var compact = false
@@ -372,15 +342,6 @@ struct KoiHairline: View {
             .fill(strong ? Koi.lineStrong : Koi.line)
             .frame(height: 1)
     }
-}
-
-extension Color {
-    static let ink = Koi.ink
-    static let action = Koi.accent
-    static let brand = Koi.accent
-    static let canvas = Koi.paper
-    static let surface = Koi.surface
-    static let subtle = Koi.wash
 }
 
 func statusColor(_ status: String) -> Color {

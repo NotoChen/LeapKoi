@@ -8,23 +8,53 @@ from typing import Any, Callable
 
 import listener_core as core
 
+PROTOCOL_VERSION = 1
+
 
 class Events:
-    def __init__(self, sink: Callable[[dict[str, Any]], None] | None = None):
+    def __init__(
+        self,
+        sink: Callable[[dict[str, Any]], None] | None = None,
+        *,
+        on_broken_pipe: Callable[[], None] | None = None,
+        observer: Callable[[str, dict[str, Any]], None] | None = None,
+    ):
         self.lock = threading.Lock()
         self.sink = sink
+        self.on_broken_pipe = on_broken_pipe
+        self.observer = observer
+        self.broken_pipe = False
 
     def send(self, event_type: str, /, **values: Any) -> None:
         payload = {"type": event_type, "timestamp": time.time(), **values}
+        observer = self.observer
+        if observer is not None:
+            try:
+                observer(event_type, payload)
+            except Exception:
+                pass
+        notify_broken = False
         with self.lock:
             if self.sink:
                 self.sink(payload)
             else:
                 try:
-                    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                    encoded = json.dumps(payload, ensure_ascii=False, default=str) + "\n"
+                    sys.stdout.write(encoded)
                     sys.stdout.flush()
                 except BrokenPipeError:
-                    pass
+                    if not self.broken_pipe:
+                        self.broken_pipe = True
+                        notify_broken = True
+                except OSError:
+                    if not self.broken_pipe:
+                        self.broken_pipe = True
+                        notify_broken = True
+        if notify_broken and self.on_broken_pipe is not None:
+            try:
+                self.on_broken_pipe()
+            except Exception:
+                pass
 
 
 class EventConsole(core.Console):
@@ -38,9 +68,10 @@ class EventConsole(core.Console):
     def _write(self, icon: str, message: str) -> None:
         levels = {"❌": "error", "⚠️": "warning", "✅": "success", "🔧": "debug"}
         level = levels.get(icon, "info")
+        redacted = core.redact_sensitive_text(message)
         if level == "error":
-            self.last_error = message
-        self.events.send("log", level=level, message=message,
+            self.last_error = redacted
+        self.events.send("log", level=level, message=redacted,
                          task_id=getattr(self.local, "task_id", ""),
                          mr_key=getattr(self.local, "mr_key", ""))
         if icon == "🟢" and self.on_ready:

@@ -6,7 +6,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import re
 import threading
 import time
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urlencode, urlsplit
 import weakref
 
@@ -14,6 +14,7 @@ import listener_core as core
 
 AVATAR_HOST_SUFFIXES = ("dingtalk.com", "alicdn.com")
 GITLAB_AVATAR_HOST_SUFFIXES = ("gravatar.com",)
+AVATAR_SUCCESS_TTL_SECONDS = 6 * 60 * 60
 AVATAR_FAILURE_TTL_SECONDS = 60
 AVATAR_CACHE_LIMIT = 512
 CONTACT_CACHE_SECONDS = 300
@@ -56,26 +57,16 @@ def _search_contacts(
     return contacts
 
 
-def allowed_avatar_url(value: str) -> bool:
+def _normalize_trusted_url(
+    raw: str,
+    *,
+    allowed_suffixes: Sequence[str],
+    exact_hosts: Sequence[str] = (),
+) -> str:
+    if raw.startswith("//"):
+        raw = "https:" + raw
     try:
-        parsed = urlsplit(value)
-        hostname = (parsed.hostname or "").lower()
-        port = parsed.port
-    except ValueError:
-        return False
-    if parsed.scheme.lower() != "https" or not hostname or parsed.username or parsed.password:
-        return False
-    if port not in (None, 443):
-        return False
-    return any(hostname == suffix or hostname.endswith("." + suffix)
-               for suffix in AVATAR_HOST_SUFFIXES)
-
-
-def normalized_avatar_url(value: str) -> str:
-    if value.startswith("//"):
-        value = "https:" + value
-    try:
-        parsed = urlsplit(value)
+        parsed = urlsplit(raw)
         hostname = (parsed.hostname or "").lower()
         port = parsed.port
     except ValueError:
@@ -88,15 +79,20 @@ def normalized_avatar_url(value: str) -> str:
         or port not in (None, 443)
     ):
         return ""
-    if not any(hostname == suffix or hostname.endswith("." + suffix)
-               for suffix in AVATAR_HOST_SUFFIXES):
+    trusted = any(hostname == host.lower() for host in exact_hosts if host) or any(
+        hostname == suffix or hostname.endswith("." + suffix)
+        for suffix in allowed_suffixes
+    )
+    if not trusted:
         return ""
-    # DingTalk's legacy API often returns an HTTP avatar even though the same
-    # object is available over HTTPS. Upgrade it instead of dropping the
-    # avatar entirely.
+    # Upgrade legacy HTTP avatar links to HTTPS instead of dropping them.
     if parsed.scheme.lower() == "http":
         parsed = parsed._replace(scheme="https")
     return parsed.geturl()
+
+
+def normalized_avatar_url(value: str) -> str:
+    return _normalize_trusted_url(value, allowed_suffixes=AVATAR_HOST_SUFFIXES)
 
 
 def messagepack_uint(data: bytes, position: int) -> tuple[int, int] | None:
@@ -265,43 +261,18 @@ def gitlab_avatar_url(value: object, gitlab_host: str) -> str:
     if not isinstance(value, str) or not value.strip() or not gitlab_host:
         return ""
     raw = value.strip()
-    if raw.startswith("//"):
-        raw = "https:" + raw
-    elif raw.startswith("/"):
+    if raw.startswith("/"):
         # GitLab returns uploaded avatars as a path on the configured host.
         raw = f"https://{gitlab_host}{raw}"
-    try:
-        parsed = urlsplit(raw)
-        hostname = (parsed.hostname or "").lower()
-        port = parsed.port
-    except ValueError:
-        return ""
-    if (
-        parsed.scheme.lower() not in {"http", "https"}
-        or not hostname
-        or parsed.username
-        or parsed.password
-        or port not in (None, 443)
-    ):
-        return ""
-    trusted = hostname == gitlab_host.lower() or any(
-        hostname == suffix or hostname.endswith("." + suffix)
-        for suffix in GITLAB_AVATAR_HOST_SUFFIXES
+    return _normalize_trusted_url(
+        raw,
+        allowed_suffixes=GITLAB_AVATAR_HOST_SUFFIXES,
+        exact_hosts=(gitlab_host,),
     )
-    if not trusted:
-        return ""
-    if parsed.scheme.lower() == "http":
-        parsed = parsed._replace(scheme="https")
-    return parsed.geturl()
 
 
 def gitlab_username_hints(contact: core.ContactCandidate) -> list[str]:
-    """Derive GitLab usernames from the corporate DingTalk user id.
-
-    This installation uses ``<gitlab-username>.<initials>`` as the DingTalk
-    userId (for example ``jixing.fjw`` for GitLab user ``jixing``), so the
-    segment before the first dot is the strongest identity link available.
-    """
+    """Derive GitLab usernames from the corporate DingTalk user id."""
     user_id = contact.user_id.strip()
     if not user_id:
         return []
@@ -313,18 +284,21 @@ def gitlab_username_hints(contact: core.ContactCandidate) -> list[str]:
     return hints
 
 
+def _gitlab_optional_api(glab: core.GlabClient, endpoint: str, description: str) -> Any:
+    """Run an optional avatar query with a single attempt to avoid stalling workers."""
+    try:
+        return glab.api(endpoint, description, attempts=1)
+    except TypeError:
+        # Compatibility with minimal mock/fake clients in tests.
+        return glab.api(endpoint, description)
+
+
 def lookup_gitlab_avatar(
     glab: core.GlabClient,
     contact: core.ContactCandidate,
     gitlab_host: str,
 ) -> str:
-    """Fall back to the sender's GitLab avatar when DingTalk has none.
-
-    Identity is resolved by exact GitLab username from the DingTalk user id
-    first; a name search is only a secondary fallback. Search results are
-    substring-based, so every match must be exact and unique. A conflicting
-    match stays unresolved instead of guessing which colleague the sender is.
-    """
+    """Fall back to the sender's GitLab avatar when DingTalk has none."""
     name = contact.name.strip()
     if not name or not gitlab_host:
         return ""
@@ -333,7 +307,7 @@ def lookup_gitlab_avatar(
     for hint in gitlab_username_hints(contact):
         query = urlencode({"username": hint, "per_page": "20"})
         try:
-            payload = glab.api(f"users?{query}", f"查询 {name} 的 GitLab 账号")
+            payload = _gitlab_optional_api(glab, f"users?{query}", f"查询 {name} 的 GitLab 账号")
         except core.AutomationError:
             continue
         if not isinstance(payload, list):
@@ -357,7 +331,7 @@ def lookup_gitlab_avatar(
 
     query = urlencode({"search": name, "per_page": "20"})
     try:
-        payload = glab.api(f"users?{query}", f"查询 {name} 的 GitLab 头像")
+        payload = _gitlab_optional_api(glab, f"users?{query}", f"查询 {name} 的 GitLab 头像")
     except core.AutomationError:
         return ""
     if not isinstance(payload, list):
@@ -390,7 +364,7 @@ class SenderAvatars:
 
     def cached_url(self, sender_id: str) -> str:
         with self.lock:
-            url, expires = self.cache.get(sender_id, ("", 0))
+            url, expires = self.cache.get(sender_id, ("", 0.0))
             return url if expires > time.monotonic() else ""
 
     def _store_locked(self, sender_id: str, url: str, expires: float) -> None:
@@ -404,45 +378,49 @@ class SenderAvatars:
             return
         with self.lock:
             if not self.closed:
-                self._store_locked(sender_id, url, float("inf"))
+                self._store_locked(sender_id, url, time.monotonic() + AVATAR_SUCCESS_TTL_SECONDS)
 
     def request(self, contact: core.ContactCandidate, task_id: str) -> None:
         sender_id = contact.open_dingtalk_id
+        publish_url = ""
         with self.lock:
             if self.closed:
                 return
             cached = self.cache.get(sender_id)
             if cached and cached[1] > time.monotonic():
-                if cached[0]:
-                    self.publish(task_id, cached[0])
-                return
-            if sender_id in self.waiting:
+                publish_url = cached[0]
+            elif sender_id in self.waiting:
                 self.waiting[sender_id].add(task_id)
                 return
-            self.waiting[sender_id] = {task_id}
-            future = self.pool.submit(self.lookup, contact)
-            future.add_done_callback(lambda result: self._finish(sender_id, result))
+            else:
+                self.waiting[sender_id] = {task_id}
+                try:
+                    future = self.pool.submit(self.lookup, contact)
+                except RuntimeError:
+                    self.waiting.pop(sender_id, None)
+                    return
+                future.add_done_callback(lambda result: self._finish(sender_id, result))
+                return
+        if publish_url:
+            self.publish(task_id, publish_url)
 
     def _finish(self, sender_id: str, future: Future) -> None:
         try:
             url = future.result()
         except Exception:
             url = ""
+        to_publish: list[str] = []
         with self.lock:
             task_ids = self.waiting.pop(sender_id, set())
             if self.closed:
                 return
-            # Successful addresses last for this listening session. Missing or
-            # failed lookups can be retried by a later request without waiting
-            # for a long negative-cache window.
-            self._store_locked(
-                sender_id,
-                url,
-                float("inf") if url else time.monotonic() + AVATAR_FAILURE_TTL_SECONDS,
-            )
-            for task_id in task_ids:
-                if url:
-                    self.publish(task_id, url)
+            ttl = AVATAR_SUCCESS_TTL_SECONDS if url else AVATAR_FAILURE_TTL_SECONDS
+            self._store_locked(sender_id, url, time.monotonic() + ttl)
+            if url:
+                to_publish = list(task_ids)
+        # Never perform IPC/stdout publishing while holding self.lock.
+        for task_id in to_publish:
+            self.publish(task_id, url)
 
     def close(self) -> None:
         with self.lock:

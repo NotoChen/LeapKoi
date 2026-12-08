@@ -6,14 +6,15 @@ import SwiftUI
 @MainActor
 final class SettingsWindowController: NSWindowController {
     init(model: AppModel, initialPane: SettingsPane = .source) {
+        let visibleHeight = NSScreen.main?.visibleFrame.height ?? 900
+        let initialHeight = min(780, max(580, visibleHeight - 48))
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 900, height: 780),
-            // The content view starts below the title bar. The host paints the
-            // paper window background behind the traffic lights so the native
-            // close button remains reachable.
-            styleMask: [.titled, .closable, .miniaturizable],
+            contentRect: NSRect(x: 0, y: 0, width: 900, height: initialHeight),
+            // Keep the window resizable so 13-inch displays never clip the footer.
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false
         )
+        window.minSize = NSSize(width: 760, height: 560)
         window.title = "设置"
         window.identifier = NSUserInterfaceItemIdentifier("leapkoi.settings")
         window.titleVisibility = .hidden

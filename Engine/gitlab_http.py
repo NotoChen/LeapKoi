@@ -35,6 +35,8 @@ DIRECT_DNS_TIMEOUT_LIMIT_SECONDS = 5.0
 # proactively instead of spending a request on discovering that.
 KEEPALIVE_IDLE_SECONDS = 45.0
 DNS_CACHE_SECONDS = 60.0
+TOKEN_NEGATIVE_CACHE_SECONDS = 300.0
+CONNECTION_POOL_SIZE = 16
 
 
 class _DirectUnavailable(Exception):
@@ -53,27 +55,35 @@ class _DnsJob:
 
 
 class _DnsResolver:
-    """One bounded resolver thread per client, with a short-lived address cache.
+    """One bounded resolver thread per client, with in-flight deduplication and TTL cache.
 
-    The previous implementation started a new thread for every connection. A
-    stalled lookup therefore leaked a thread per request, and a healthy lookup
-    paid for getaddrinfo on every TLS connection. This owns a single worker and
-    reuses the answer for the lifetime of one GitLab client.
+    Checks both monotonic and wall-clock timestamps so macOS system sleep
+    (which pauses monotonic time) invalidates stale pre-sleep DNS entries.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._cache: dict[tuple[str, int], tuple[float, list[tuple[Any, ...]]]] = {}
-        self._jobs: queue.Queue[_DnsJob] = queue.Queue()
+        self._cache: dict[tuple[str, int], tuple[float, float, list[tuple[Any, ...]]]] = {}
+        self._in_flight: dict[tuple[str, int], _DnsJob] = {}
+        self._jobs: queue.Queue[_DnsJob | None] = queue.Queue()
         self._thread: threading.Thread | None = None
+        self._closed = False
 
     def resolve(self, host: str, port: int, timeout: float) -> list[tuple[Any, ...]]:
         key = (host, port)
-        now = time.monotonic()
+        mono_now = time.monotonic()
+        wall_now = time.time()
         with self._lock:
             cached = self._cache.get(key)
-            if cached is not None and cached[0] > now and cached[1]:
-                return cached[1]
+            if (
+                cached is not None
+                and cached[0] > mono_now
+                and cached[1] > wall_now
+                and cached[2]
+            ):
+                return cached[2]
+            if self._closed:
+                raise core.AutomationError(f"无法解析 GitLab 地址：{host}", retryable=True)
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(
                     target=self._run,
@@ -81,8 +91,11 @@ class _DnsResolver:
                     daemon=True,
                 )
                 self._thread.start()
-        job = _DnsJob(host, port)
-        self._jobs.put(job)
+            job = self._in_flight.get(key)
+            if job is None:
+                job = _DnsJob(host, port)
+                self._in_flight[key] = job
+                self._jobs.put(job)
         if not job.done.wait(max(0.05, timeout)):
             raise core.AutomationError(
                 f"无法解析 GitLab 地址：{host}",
@@ -95,23 +108,42 @@ class _DnsResolver:
                 core.compact_error_detail(str(job.error)),
                 retryable=True,
             )
-        if job.addresses:
-            with self._lock:
-                self._cache[key] = (time.monotonic() + DNS_CACHE_SECONDS, job.addresses)
         return job.addresses
 
     def invalidate(self) -> None:
         with self._lock:
             self._cache.clear()
 
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._cache.clear()
+            thread = self._thread
+        if thread is not None and thread.is_alive():
+            self._jobs.put(None)
+
     def _run(self) -> None:
         while True:
             job = self._jobs.get()
+            if job is None:
+                return
+            key = (job.host, job.port)
             try:
                 job.addresses = socket.getaddrinfo(job.host, job.port, type=socket.SOCK_STREAM)
             except Exception as error:  # getaddrinfo raises gaierror/UnicodeError
                 job.error = error
             finally:
+                with self._lock:
+                    if self._in_flight.get(key) is job:
+                        self._in_flight.pop(key, None)
+                    if job.addresses and not self._closed:
+                        self._cache[key] = (
+                            time.monotonic() + DNS_CACHE_SECONDS,
+                            time.time() + DNS_CACHE_SECONDS,
+                            job.addresses,
+                        )
                 job.done.set()
 
 
@@ -120,10 +152,18 @@ class _BoundedHTTPSConnection(http.client.HTTPSConnection):
 
     def __init__(self, *args, resolver: _DnsResolver | None = None, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self._owns_resolver = resolver is None
         self._resolver = resolver or _DnsResolver()
         # HTTPConnection installs socket.create_connection as an instance
         # attribute, so replacing the method alone would have no effect.
         self._create_connection = self._bounded_create_connection
+
+    def close(self) -> None:
+        try:
+            super().close()
+        finally:
+            if self._owns_resolver:
+                self._resolver.close()
 
     def _bounded_create_connection(self, address, timeout=None, source_address=None):
         host, port = address[0], address[1]
@@ -150,8 +190,6 @@ class _BoundedHTTPSConnection(http.client.HTTPSConnection):
 
 
 class GitLabHTTPClient(core.GlabClient):
-    supports_parallel_approval_prefetch = True
-
     def __init__(
         self,
         executable: str,
@@ -183,14 +221,25 @@ class GitLabHTTPClient(core.GlabClient):
         # and the CLI fallback authenticate as different people.
         self.allow_env_tokens = allow_env_tokens
         self._resolved_primary_token: str | None = None
+        self._token_lookup_failed_until: float = 0.0
         self._token_lock = threading.Lock()
         self._direct_disabled = False
-        self._connections = threading.local()
+        self._pool: queue.LifoQueue[tuple[http.client.HTTPSConnection, float, float]] = queue.LifoQueue(
+            maxsize=CONNECTION_POOL_SIZE
+        )
+        self._closed = False
         self._dns = _DnsResolver()
         # Certificate loading is comparatively expensive. Reuse one validated
-        # context across the approval and prefetch workers; each worker still
-        # owns its own long-lived HTTP connection.
+        # context across all pooled HTTPS connections.
         self._ssl_context = ssl.create_default_context()
+
+    @property
+    def supports_parallel_approval_prefetch(self) -> bool:
+        if self._direct_disabled:
+            return False
+        if self.primary_token or self._resolved_primary_token:
+            return True
+        return time.monotonic() >= self._token_lookup_failed_until
 
     def _token(self, use_leader: bool) -> str:
         if use_leader:
@@ -202,12 +251,18 @@ class GitLabHTTPClient(core.GlabClient):
         with self._token_lock:
             if self._resolved_primary_token:
                 return self._resolved_primary_token
+            now = time.monotonic()
+            if now < self._token_lookup_failed_until:
+                raise _DirectUnavailable
+            if self.stop_event is not None and self.stop_event.is_set():
+                raise core.ProcessingStopped("监听正在停止，未读取 GitLab 凭据")
             if self.allow_env_tokens:
                 for name in ("GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN"):
                     value = os.environ.get(name, "").strip()
                     if value:
                         self._resolved_primary_token = value
                         return value
+            env = None if self.allow_env_tokens else self.environment(False)
             try:
                 completed = subprocess.run(
                     [
@@ -222,13 +277,20 @@ class GitLabHTTPClient(core.GlabClient):
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
-                    timeout=30,
+                    env=env,
+                    timeout=min(30, max(5, self.command_timeout)),
                     check=False,
                 )
             except (OSError, subprocess.SubprocessError) as error:
+                self._token_lookup_failed_until = time.monotonic() + TOKEN_NEGATIVE_CACHE_SECONDS
                 raise _DirectUnavailable from error
             token = (completed.stdout or "").strip()
             if completed.returncode != 0 or not token:
+                # When glab stores credentials in macOS Keychain, config get
+                # token returns empty. Cache this miss so subsequent API calls
+                # do not spawn a doomed subprocess on every request.
+                self._token_lookup_failed_until = time.monotonic() + TOKEN_NEGATIVE_CACHE_SECONDS
+                self.console.debug("未在 glab 配置中发现可读 Token，后续将直接复用 glab 执行")
                 raise _DirectUnavailable
             self._resolved_primary_token = token
             self.console.debug("已复用 glab 登录凭据启用快速 GitLab API")
@@ -238,13 +300,21 @@ class GitLabHTTPClient(core.GlabClient):
         return float(max(1, min(self.command_timeout, limit)))
 
     def _connection(self) -> http.client.HTTPSConnection:
-        cached = getattr(self._connections, "value", None)
-        if cached is not None:
-            connection, last_used = cached
-            if time.monotonic() - last_used <= KEEPALIVE_IDLE_SECONDS and connection.sock is not None:
+        mono_now = time.monotonic()
+        wall_now = time.time()
+        while True:
+            try:
+                connection, last_mono, last_wall = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            if (
+                not self._closed
+                and connection.sock is not None
+                and mono_now - last_mono <= KEEPALIVE_IDLE_SECONDS
+                and wall_now - last_wall <= KEEPALIVE_IDLE_SECONDS
+            ):
                 return connection
-            # A stale socket must be discarded before it can fail a write.
-            self._drop_connection()
+            self._close_connection(connection)
         connection = _BoundedHTTPSConnection(
             self.hostname,
             timeout=self._direct_timeout(),
@@ -260,24 +330,51 @@ class GitLabHTTPClient(core.GlabClient):
                     1,
                 )
         except Exception:
-            connection.close()
+            self._close_connection(connection)
             raise
-        self._connections.value = (connection, time.monotonic())
         return connection
 
-    def _touch_connection(self) -> None:
-        cached = getattr(self._connections, "value", None)
-        if cached is not None:
-            self._connections.value = (cached[0], time.monotonic())
+    def _return_connection(self, connection: http.client.HTTPSConnection) -> None:
+        if self._closed or not isinstance(connection, _BoundedHTTPSConnection):
+            return
+        if connection.sock is None:
+            self._close_connection(connection)
+            return
+        try:
+            self._pool.put_nowait((connection, time.monotonic(), time.time()))
+        except queue.Full:
+            self._close_connection(connection)
 
-    def _drop_connection(self) -> None:
-        cached = getattr(self._connections, "value", None)
-        self._connections.value = None
-        if cached is not None:
+    @staticmethod
+    def _close_connection(connection: http.client.HTTPSConnection) -> None:
+        try:
+            connection.close()
+        except OSError:
+            pass
+
+    def _drop_connection(self, connection: http.client.HTTPSConnection | None = None) -> None:
+        if connection is not None:
+            self._close_connection(connection)
+
+    def _drain_pool(self) -> None:
+        while True:
             try:
-                cached[0].close()
-            except OSError:
-                pass
+                connection, _mono, _wall = self._pool.get_nowait()
+            except queue.Empty:
+                break
+            self._close_connection(connection)
+
+    def reset_network_state(self) -> None:
+        """Drop pooled sockets and DNS cache after macOS sleep/wake or VPN switch."""
+        self._drain_pool()
+        self._dns.invalidate()
+        with self._token_lock:
+            self._token_lookup_failed_until = 0.0
+
+    def close(self) -> None:
+        self._closed = True
+        self._drain_pool()
+        self._dns.close()
 
     def _perform(
         self,
@@ -292,6 +389,7 @@ class GitLabHTTPClient(core.GlabClient):
         original_timeout = sock.gettimeout() if sock is not None else None
         if timeout is not None and sock is not None:
             sock.settimeout(timeout)
+        reusable = False
         try:
             connection.request(method, path, body=body, headers=dict(headers))
             response = connection.getresponse()
@@ -301,26 +399,26 @@ class GitLabHTTPClient(core.GlabClient):
                 str(key).lower(): str(value)
                 for key, value in response.getheaders()
             }
-            if len(raw) > MAX_RESPONSE_BYTES:
-                # Do not reuse a connection with an unconsumed response body.
-                self._drop_connection()
-            elif response.will_close:
-                self._drop_connection()
-            else:
-                self._touch_connection()
+            if len(raw) <= MAX_RESPONSE_BYTES and not response.will_close:
+                reusable = True
             return status, raw, response_headers
         except BaseException:
             # The HTTP state machine is only trustworthy after a complete
             # response. Any interruption leaves the pooled socket unusable.
-            self._drop_connection()
+            self._drop_connection(connection)
             raise
         finally:
-            sock = getattr(connection, "sock", None)
-            if timeout is not None and original_timeout is not None and sock is not None:
-                try:
-                    sock.settimeout(original_timeout)
-                except OSError:
-                    self._drop_connection()
+            if reusable:
+                sock = getattr(connection, "sock", None)
+                if timeout is not None and original_timeout is not None and sock is not None:
+                    try:
+                        sock.settimeout(original_timeout)
+                    except OSError:
+                        reusable = False
+            if reusable:
+                self._return_connection(connection)
+            else:
+                self._drop_connection(connection)
 
     def _request_once(
         self,
@@ -360,13 +458,17 @@ class GitLabHTTPClient(core.GlabClient):
                     timeout=timeout,
                 )
                 break
+            except (UnicodeEncodeError, ValueError) as error:
+                raise core.AutomationError(
+                    f"{description}失败：GitLab Token 包含无效字符",
+                    retryable=False,
+                ) from error
             except (ssl.SSLError, ssl.CertificateError) as error:
-                self._drop_connection()
                 self._direct_disabled = True
+                self._drain_pool()
                 self.console.debug("GitLab 直连 TLS 校验不可用，回退到 glab")
                 raise _DirectUnavailable from error
             except (TimeoutError, socket.timeout) as error:
-                self._drop_connection()
                 self._dns.invalidate()
                 raise core.AutomationError(
                     f"{description}失败：请求超时",
@@ -379,7 +481,6 @@ class GitLabHTTPClient(core.GlabClient):
                 ConnectionResetError,
                 BrokenPipeError,
             ) as error:
-                self._drop_connection()
                 # The address may have changed with a VPN transition; do not
                 # keep reconnecting to a stale answer.
                 self._dns.invalidate()
@@ -393,7 +494,7 @@ class GitLabHTTPClient(core.GlabClient):
                 ) from error
 
         if status < 200 or status >= 300:
-            if status == 401 and not self.primary_token:
+            if status == 401 and not use_leader and not self.primary_token:
                 with self._token_lock:
                     self._resolved_primary_token = None
             raise self._http_error(
@@ -462,6 +563,7 @@ class GitLabHTTPClient(core.GlabClient):
         use_leader: bool,
         fields: Mapping[str, str] | None = None,
         timeout: float | None = None,
+        attempts: int | None = None,
     ) -> Any:
         def operation() -> Any:
             payload, _headers = self._request_once(
@@ -480,21 +582,31 @@ class GitLabHTTPClient(core.GlabClient):
                 console=self.console,
                 description=description,
                 stop_event=self.stop_event,
-                attempts=self.retry_attempts,
+                attempts=self.retry_attempts if attempts is None else attempts,
                 retry_delays=self.retry_delays,
             )
         return operation()
 
-    def api(self, endpoint: str, description: str, use_leader: bool = False) -> Any:
+    def api(
+        self,
+        endpoint: str,
+        description: str,
+        use_leader: bool = False,
+        *,
+        attempts: int | None = None,
+    ) -> Any:
         try:
             return self._read(
                 "GET",
                 endpoint,
                 description,
                 use_leader=use_leader,
+                attempts=attempts,
             )
         except _DirectUnavailable:
-            return super().api(endpoint, description, use_leader)
+            if attempts is None:
+                return super().api(endpoint, description, use_leader)
+            return super().api(endpoint, description, use_leader, attempts=attempts)
 
     def commit_count(self, ref: core.MRRef, use_leader: bool = False) -> int:
         try:
@@ -506,7 +618,7 @@ class GitLabHTTPClient(core.GlabClient):
             def load(current: str) -> tuple[Any, Mapping[str, str]]:
                 return self._request_once(
                     "GET",
-                    f"{ref.api_base}/commits?per_page=100&page={urllib.parse.quote(current)}",
+                    f"{ref.api_base}/commits?per_page=20&page={urllib.parse.quote(current)}",
                     description,
                     use_leader=use_leader,
                 )
@@ -529,9 +641,9 @@ class GitLabHTTPClient(core.GlabClient):
                 if first_page:
                     # GitLab returns the total for the list even when the body
                     # has already been paginated. This is the common case and
-                    # avoids one round trip per 100 commits.
+                    # avoids extra round trips.
                     total = str(headers.get("x-total") or "").strip()
-                    if total.isdigit():
+                    if total.isascii() and total.isdigit():
                         return int(total)
                 count += len(payload)
                 page = str(headers.get("x-next-page") or "").strip()

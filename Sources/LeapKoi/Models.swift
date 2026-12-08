@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct AppSettings: Codable, Equatable {
@@ -62,22 +63,40 @@ struct AppSettings: Codable, Equatable {
         }
         return value
     }
+    static func isValidToken(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        return trimmed.unicodeScalars.allSatisfy { scalar in
+            scalar.isASCII && scalar.value >= 0x20 && scalar.value != 0x7F
+        }
+    }
+    private static func isDedicatedDataDirectory(_ folder: URL) -> Bool {
+        let standardized = folder.standardizedFileURL.path
+        let forbidden: Set<String> = [
+            "/", "/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp",
+            NSHomeDirectory(),
+            NSHomeDirectory() + "/Desktop",
+            NSHomeDirectory() + "/Documents",
+            NSHomeDirectory() + "/Downloads"
+        ]
+        return !forbidden.contains(standardized)
+    }
+    func encodedDictionary() -> [String: Any]? {
+        guard let encoded = try? Self.encoder.encode(self) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: encoded)) as? [String: Any]
+    }
     func dictionary() -> [String: Any] {
-        (try? JSONSerialization.jsonObject(with: Self.encoder.encode(self))) as? [String: Any] ?? [:]
+        encodedDictionary() ?? [:]
     }
     static func load(from url: URL) throws -> AppSettings {
         guard FileManager.default.fileExists(atPath: url.path) else { return AppSettings() }
-        // Older builds created a world-readable settings.json. Tighten existing
-        // installs on read as well as on save, so the tokens are protected
-        // before the next configuration change.
-        try? FileManager.default.setAttributes(
-            [.posixPermissions: 0o700],
-            ofItemAtPath: url.deletingLastPathComponent().path
-        )
-        try? FileManager.default.setAttributes(
-            [.posixPermissions: 0o600],
-            ofItemAtPath: url.path
-        )
+        // Tighten permissions on existing installs without touching shared
+        // directories such as /tmp or ~/Desktop if --config points there.
+        let folder = url.deletingLastPathComponent()
+        if isDedicatedDataDirectory(folder) {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         let source = try JSONSerialization.jsonObject(with: Data(contentsOf: url))
         guard let dictionary = source as? [String: Any] else {
             throw NSError(domain: "LeapKoi", code: 1, userInfo: [NSLocalizedDescriptionKey: "配置文件需要是 JSON 对象"])
@@ -89,8 +108,6 @@ struct AppSettings: Codable, Equatable {
         guard settings.schemaVersion == AppSettings.currentSchemaVersion else {
             throw NSError(domain: "LeapKoi", code: 3, userInfo: [NSLocalizedDescriptionKey: "配置文件版本与当前应用不一致，请检查版本或迁移配置"])
         }
-        // The current schema is still v1. Keeping the field and this guard
-        // makes future migrations explicit instead of silently accepting them.
         settings.schemaVersion = AppSettings.currentSchemaVersion
         if let host = AppSettings.normalizedGitlabHost(settings.gitlabHost) {
             settings.gitlabHost = host
@@ -107,13 +124,48 @@ struct AppSettings: Codable, Equatable {
         let manager = FileManager.default
         let folder = url.deletingLastPathComponent()
         try manager.createDirectory(at: folder, withIntermediateDirectories: true)
-        // The settings file contains GitLab tokens. Keep it private to this
-        // account instead of relying on the process umask.
-        try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        if Self.isDedicatedDataDirectory(folder) {
+            try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
+        }
         var normalized = self
         normalized.gitlabHost = Self.normalizedGitlabHost(gitlabHost) ?? gitlabHost
-        try Self.encoder.encode(normalized).write(to: url, options: .atomic)
-        try? manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        let data = try Self.encoder.encode(normalized)
+        // Create the temporary file with 0o600 directly before writing tokens
+        // and atomically rename into place, eliminating the 0644 race window.
+        let tempURL = folder.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        let fd = open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno),
+                          userInfo: [NSLocalizedDescriptionKey: "无法创建临时配置文件"])
+        }
+        var wrote = false
+        do {
+            try data.withUnsafeBytes { rawBuffer in
+                guard let base = rawBuffer.baseAddress else { return }
+                var written = 0
+                while written < rawBuffer.count {
+                    let chunk = Darwin.write(fd, base.advanced(by: written), rawBuffer.count - written)
+                    if chunk < 0 {
+                        if errno == EINTR { continue }
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno),
+                                      userInfo: [NSLocalizedDescriptionKey: "写入配置文件失败"])
+                    }
+                    written += chunk
+                }
+            }
+            _ = fchmod(fd, S_IRUSR | S_IWUSR)
+            _ = fsync(fd)
+            close(fd)
+            wrote = true
+            if Darwin.rename(tempURL.path, url.path) != 0 {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno),
+                              userInfo: [NSLocalizedDescriptionKey: "替换配置文件失败"])
+            }
+        } catch {
+            if !wrote { close(fd) }
+            try? manager.removeItem(at: tempURL)
+            throw error
+        }
     }
     var validationIssue: String? {
         if schemaVersion != AppSettings.currentSchemaVersion { return "配置版本与当前应用不一致" }
@@ -124,8 +176,9 @@ struct AppSettings: Codable, Equatable {
             (appearance, ["system", "light", "dark"])
         ]
         if options.contains(where: { !$0.1.contains($0.0) }) { return "配置中包含不支持的选项值" }
-        if approvalGroup.trimmingCharacters(in: .whitespaces).isEmpty || senderGroup.trimmingCharacters(in: .whitespaces).isEmpty { return "请填写审批群和人员来源群" }
+        if approvalGroup.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || senderGroup.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "请填写审批群和人员来源群" }
         if AppSettings.normalizedGitlabHost(gitlabHost) == nil { return "GitLab 地址只填写主机名，例如 git2.superboss.cc" }
+        if !Self.isValidToken(gitlabToken) || !Self.isValidToken(fallbackToken) { return "GitLab Token 包含无效字符（不能含换行或非 ASCII 字符）" }
         let ranges: [(Int, ClosedRange<Int>, String)] = [
             (queueCapacity, 1...10000, "队列容量"), (maxQueueAgeSeconds, 0...604800, "最长等待时间"),
             (maxConcurrentMrs, 1...16, "并发数量"), (maxMrsPerMessage, 1...200, "单条消息 MR 上限"),
@@ -138,7 +191,6 @@ struct AppSettings: Codable, Equatable {
         return nil
     }
     var connectionSignature: String {
-        // Group selections are compared with the identities resolved by the listener.
         [profile, AppSettings.normalizedGitlabHost(gitlabHost) ?? gitlabHost,
          gitlabToken, fallbackToken, dwsPath, glabPath].joined(separator: "\u{1F}")
     }
@@ -178,6 +230,24 @@ struct ListeningConfiguration: Equatable {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         return name == originalName.trimmingCharacters(in: .whitespacesAndNewlines) ||
                name == resolved?.title.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+enum EngineRunStatus: String {
+    case idle, ready, checking, starting, listening, paused, locked, reconnecting, stopping, stopped, error
+
+    var isActive: Bool {
+        switch self {
+        case .listening, .paused, .locked, .reconnecting: true
+        default: false
+        }
+    }
+
+    var isTransitional: Bool {
+        switch self {
+        case .checking, .starting, .stopping: true
+        default: false
+        }
     }
 }
 
@@ -231,6 +301,19 @@ struct MRItem: Identifiable, Equatable {
     var mergeOwnerKnown = false
     var createdAt = ""
     var updatedAt = ""
+
+    func safeOpenURL(gitlabHost: String) -> URL? {
+        guard let parsed = URL(string: url),
+              parsed.scheme?.lowercased() == "https",
+              let host = parsed.host?.lowercased(),
+              parsed.user == nil, parsed.password == nil,
+              parsed.port == nil || parsed.port == 443 else { return nil }
+        if let trusted = AppSettings.normalizedGitlabHost(gitlabHost), host != trusted {
+            return nil
+        }
+        return parsed
+    }
+
     var approvalSummary: String {
         if !approvalsKnown { return "审批人：未获取" }
         if approvers.isEmpty { return "审批人：GitLab 未返回" }
@@ -264,7 +347,10 @@ struct MRItem: Identifiable, Equatable {
         merge(data)
     }
     mutating func merge(_ data: [String: Any]) {
-        if let v = data["url"] as? String, !v.isEmpty { url = v }
+        if let v = data["url"] as? String, !v.isEmpty,
+           let parsed = URL(string: v), parsed.scheme?.lowercased() == "https" {
+            url = v
+        }
         if let v = data["title"] as? String { title = v }
         if let v = data["status"] as? String { status = v }
         if let v = data["stage"] as? String { stage = v }
@@ -336,6 +422,13 @@ struct ApprovalTask: Identifiable, Equatable {
         if let v = data["unknown_merge_count"] as? Int { unknownMergeCount = v }
     }
     var hasErrors: Bool { ["failed", "partial", "invalid"].contains(status) }
+    var canRetry: Bool {
+        ["failed", "partial", "stopped"].contains(status) &&
+        mrs.contains { $0.status != "completed" && !$0.url.isEmpty }
+    }
+    var canResendReceived: Bool {
+        !received && (mergedCount > 0 || ownedMergeCount > 0 || mrs.contains { $0.status == "completed" })
+    }
     var waiting: Bool { status == "queued" }
     var running: Bool { status == "running" }
     var resolvedMRSummaries: [String] {
@@ -380,14 +473,8 @@ struct ProfileOption: Identifiable {
 enum TaskFilter: String, CaseIterable, Identifiable {
     case all, swimming, stuck, completed
     var id: String { rawValue }
-    var title: String {
-        switch self { case .all: "全部请求"; case .swimming: "进行中"; case .stuck: "异常"; case .completed: "已结束" }
-    }
     var shortTitle: String {
         switch self { case .all: "全部"; case .swimming: "进行中"; case .stuck: "异常"; case .completed: "已结束" }
-    }
-    var icon: String {
-        switch self { case .all: "tray.full"; case .swimming: "arrow.triangle.2.circlepath"; case .stuck: "exclamationmark.triangle"; case .completed: "checkmark.circle" }
     }
     func includes(_ task: ApprovalTask) -> Bool {
         switch self {
@@ -405,7 +492,6 @@ enum TaskLane: String, CaseIterable, Identifiable {
     var title: String {
         switch self { case .stuck: "异常"; case .waiting: "待处理"; case .running: "处理中"; case .passed: "已完成"; case .skipped: "已跳过" }
     }
-    func includes(_ task: ApprovalTask) -> Bool { task.lane == self }
 }
 
 func statusTitle(_ status: String) -> String {
@@ -429,8 +515,6 @@ extension MRItem {
             case "approval": 1
             case "merge": 2
             default:
-                // Older engine events sometimes omit the stage. The facts that
-                // GitLab already returned tell us which gate actually failed.
                 if !mergedBy.isEmpty || mergeOwnerKnown || ownedMerge { 2 }
                 else if approved { 2 }
                 else if approvalsKnown { 1 }

@@ -261,6 +261,24 @@ final class SettingsTests: XCTestCase {
         task.status = "queued"
         XCTAssertEqual(task.mrCountText, "等待解析")
     }
+
+    func testTokenValidationAndSafeOpenURLRejectUnsafeInputs() {
+        var settings = AppSettings()
+        settings.gitlabToken = "tok\nheader: bad"
+        XCTAssertNotNil(settings.validationIssue)
+        settings.gitlabToken = "中文令牌"
+        XCTAssertNotNil(settings.validationIssue)
+        settings.gitlabToken = "glpat-valid123"
+        XCTAssertNil(settings.validationIssue)
+
+        var mr = MRItem(["key": "erp/core!1", "url": "javascript:alert(1)"])
+        XCTAssertNil(mr.safeOpenURL(gitlabHost: "git2.superboss.cc"))
+        mr.merge(["url": "https://evil.example/erp/core/-/merge_requests/1"])
+        XCTAssertNil(mr.safeOpenURL(gitlabHost: "git2.superboss.cc"))
+        mr.merge(["url": "https://git2.superboss.cc/erp/core/-/merge_requests/1"])
+        XCTAssertEqual(mr.safeOpenURL(gitlabHost: "git2.superboss.cc")?.absoluteString,
+                       "https://git2.superboss.cc/erp/core/-/merge_requests/1")
+    }
 }
 
 #if !canImport(XCTest)
@@ -286,7 +304,8 @@ final class SettingsTests: XCTestCase {
         tests.testTaskUpdateKeepsSeparateMergeCounts()
         tests.testMRSummaryFollowsBackgroundApproverRefresh()
         tests.testMRCountUsesAvailableSummaryWhenDetailsAreMissing()
-        print("19 native model checks passed")
+        tests.testTokenValidationAndSafeOpenURLRejectUnsafeInputs()
+        print("20 native model checks passed")
         try await AvatarTests().testListAndDetailShareTheDownloadedImage()
         try await AvatarTests().testMissingOrInvalidImageReturnsThePlaceholderState()
         AvatarTests().testAvatarHostAllowlistRejectsUnsafeURLs()
@@ -342,8 +361,12 @@ final class SettingsTests: XCTestCase {
         try app.testResolvedGroupsBelongToStartupSnapshotAndIgnoreOldSessions()
         try app.testGroupIdentityMatchingPreservesConnectionAndPolicyChanges()
         try app.testEditingSameGroupNameRetainsSelection()
+        try app.testTrimActivityKeepsNewestTasksAndEvictsOldest()
+        try await app.testPausedStateResetsOnStopAndPreservesAcrossCrashRestart()
+        try app.testCancelGroupSearchClearsBusyAndHistoryHydratesOnce()
+        try await app.testRealEngineClientIPCHandshakeConfigureAndShutdown()
         SettingsWindowTests().testHostedSettingsKeepsNativeCloseButtonReachableAndClosesOnlySettings()
-        print("15 native group selection and settings-window checks passed")
+        print("19 native group selection, IPC and settings-window checks passed")
     }
 }
 #endif

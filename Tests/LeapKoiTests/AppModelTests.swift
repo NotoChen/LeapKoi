@@ -983,4 +983,99 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(client.commands.filter { $0 == "accounts" }.count, 2)
         XCTAssertEqual(client.commands.last, "accounts")
     }
+
+    func testTrimActivityKeepsNewestTasksAndEvictsOldest() throws {
+        let (model, _, folder) = try fixture()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        model.settings.activityLimit = 50
+        for i in 1...60 {
+            model.receive(["type": "task", "task": [
+                "id": "t-\(i)", "sender": "成员", "received_at": Double(1000 + i),
+                "status": "completed", "content": "MR \(i)", "mrs": []
+            ]])
+        }
+        XCTAssertEqual(model.tasks.count, 50)
+        XCTAssertEqual(model.tasks.first?.id, "t-60")
+        // t-1 was auto-selected as the first task, so it stays protected while unselected oldest t-2 is evicted.
+        XCTAssertTrue(model.tasks.contains { $0.id == "t-1" })
+        XCTAssertFalse(model.tasks.contains { $0.id == "t-2" })
+        model.selectedTaskId = "t-60"
+        model.receive(["type": "task", "task": [
+            "id": "t-61", "sender": "成员", "received_at": 2000.0,
+            "status": "completed", "content": "MR 61", "mrs": []
+        ]])
+        XCTAssertEqual(model.tasks.count, 50)
+        XCTAssertEqual(model.tasks.first?.id, "t-61")
+        XCTAssertFalse(model.tasks.contains { $0.id == "t-1" })
+    }
+
+    func testPausedStateResetsOnStopAndPreservesAcrossCrashRestart() async throws {
+        let (model, client, folder) = try fixture(autoStart: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        model.workerRestartDelays = [0.01]
+        model.launch(); model.receive(["type": "hello"])
+        ready(model, client); finishAccounts(model, client)
+        model.receive(["type": "state", "status": "paused", "connected": true, "paused": true])
+        XCTAssertTrue(model.paused)
+
+        // Crash while paused: restart must pass start_paused=true so auto-merging does not silently resume.
+        client.isRunning = false
+        model.receive(["type": "worker_exit"])
+        try await waitUntil { client.launchCount == 2 }
+        model.receive(["type": "hello"])
+        ready(model, client); finishAccounts(model, client)
+        XCTAssertEqual(client.commands.last, "start")
+        XCTAssertEqual(client.sent.last?.values["start_paused"] as? Bool, true)
+
+        // Normal stop clears paused so empty workspace does not show broken "恢复监听".
+        model.receive(["type": "state", "status": "stopped", "connected": false])
+        XCTAssertFalse(model.paused)
+    }
+
+    func testCancelGroupSearchClearsBusyAndHistoryHydratesOnce() throws {
+        let (model, client, folder) = try fixture()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        model.launch(); model.receive(["type": "hello"])
+        ready(model, client); finishAccounts(model, client)
+        model.beginGroupSearch(kind: "approval", query: "测试")
+        XCTAssertTrue(model.isBusy)
+        model.cancelGroupSearch()
+        XCTAssertFalse(model.isBusy)
+        XCTAssertFalse(model.searchingGroups)
+
+        model.receive(["type": "history", "tasks": [[
+            "id": "hist-1", "sender": "历史成员", "received_at": 1700000000.0,
+            "status": "completed", "content": "历史 MR", "mrs": []
+        ]]])
+        model.receive(["type": "history", "tasks": [[
+            "id": "hist-1", "sender": "历史成员", "received_at": 1700000000.0,
+            "status": "completed", "content": "历史 MR", "mrs": []
+        ]]])
+        XCTAssertEqual(model.tasks.count, 1)
+        XCTAssertEqual(model.tasks.first?.id, "hist-1")
+    }
+
+    func testRealEngineClientIPCHandshakeConfigureAndShutdown() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let client = EngineClient()
+        var received: [[String: Any]] = []
+        var exited = false
+        client.onEvent = { event in received.append(event) }
+        client.onExit = { exited = true }
+        try client.launch(dataDirectory: folder)
+        try await waitUntil { received.contains { $0["type"] as? String == "hello" } }
+        let hello = received.first { $0["type"] as? String == "hello" }
+        XCTAssertEqual(hello?["protocol_version"] as? Int, 1)
+        XCTAssertTrue(client.send("configure", settings: AppSettings(), values: ["request_id": "ipc-1"]))
+        XCTAssertTrue(client.send("unknown_ipc_cmd", values: ["request_id": "ipc-2"]))
+        try await waitUntil {
+            received.contains { $0["type"] as? String == "command_ack" && $0["request_id"] as? String == "ipc-1" } &&
+            received.contains { $0["type"] as? String == "error" && $0["request_id"] as? String == "ipc-2" && $0["operation_rejected"] as? Bool == true }
+        }
+        client.shutdown()
+        try await waitUntil { exited }
+        XCTAssertFalse(client.isRunning)
+    }
 }

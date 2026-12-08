@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-import os
 import hashlib
-import shutil
-import time
+import os
 from pathlib import Path
+import shutil
+import tempfile
+import time
 from typing import Any
 
 DEFAULTS: dict[str, Any] = {
@@ -52,6 +53,15 @@ DEFAULTS: dict[str, Any] = {
 }
 
 
+def _validate_token_value(name: str, value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    if any(ch in cleaned for ch in ("\r", "\n", "\x00")) or not cleaned.isascii():
+        raise ValueError(f"{name} 包含无效字符（不能含换行或非 ASCII 字符）")
+    return cleaned
+
+
 def validate(raw: dict[str, Any]) -> dict[str, Any]:
     result = DEFAULTS | {k: v for k, v in raw.items() if k in DEFAULTS}
     if isinstance(result["schema_version"], bool) or not isinstance(result["schema_version"], int):
@@ -89,9 +99,13 @@ def validate(raw: dict[str, Any]) -> dict[str, Any]:
     for key in ("retry_delays", "reconnect_delays"):
         values = result[key]
         if not isinstance(values, list) or not values or len(values) > 10 or any(
-            isinstance(v, bool) or not isinstance(v, (int, float)) or not 1 <= v <= 300 for v in values
+            isinstance(v, bool) or not isinstance(v, (int, float)) or not 1 <= v <= 300 or int(v) != v
+            for v in values
         ):
-            raise ValueError(f"{key} 需要 1 至 10 个 1–300 秒的等待时间")
+            raise ValueError(f"{key} 需要 1 至 10 个 1–300 秒的整数等待时间")
+        result[key] = [int(v) for v in values]
+    for key in ("gitlab_token", "fallback_token"):
+        result[key] = _validate_token_value(key, result[key])
     for key in ("approval_group", "sender_group", "gitlab_host"):
         if not result[key].strip():
             raise ValueError("审批群、人员来源群和 GitLab 地址不能为空")
@@ -102,6 +116,8 @@ def validate(raw: dict[str, Any]) -> dict[str, Any]:
     except ValueError as error:
         raise ValueError(str(error)) from error
     return result
+
+
 def executable(name: str, settings: dict[str, Any]) -> str | None:
     custom = settings.get(f"{name}_path", "").strip()
     if custom:
@@ -124,18 +140,42 @@ def data_dir() -> Path:
     return Path(configured or Path.home() / "Library/Application Support/LeapKoi")
 
 
+def ensure_private_data_dir(folder: Path | None = None) -> Path:
+    target = data_dir() if folder is None else folder
+    target.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(target, 0o700)
+    except OSError:
+        pass
+    return target
+
+
 STALE_COMPONENT_SECONDS = 7 * 24 * 60 * 60
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(256 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def stage_dws(source: Path) -> Path:
     """DWS expands native runtime sidecars next to itself; keep the .app immutable."""
-    digest = hashlib.sha256(source.read_bytes()).hexdigest()[:16]
-    components = data_dir() / "Components"
+    source_hash = _sha256_file(source)
+    digest = source_hash[:16]
+    components = ensure_private_data_dir() / "Components"
     folder = components / f"dws-{digest}"
     folder.mkdir(parents=True, exist_ok=True)
     destination = folder / "dws"
-    if not destination.exists():
-        import tempfile
+    needs_copy = not destination.is_file()
+    if not needs_copy:
+        try:
+            needs_copy = _sha256_file(destination) != source_hash
+        except OSError:
+            needs_copy = True
+    if needs_copy:
         descriptor, name = tempfile.mkstemp(prefix=".dws-", dir=folder)
         os.close(descriptor)
         temporary = Path(name)

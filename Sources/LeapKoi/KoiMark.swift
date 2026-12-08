@@ -9,9 +9,9 @@ enum KoiMark {
     static let pausedImage = template(state: .paused)
     static let attentionImage = template(state: .attention)
 
-    static func menuImage(paused: Bool, status: String) -> NSImage {
-        if paused || status == "locked" { return pausedImage }
-        if status == "error" { return attentionImage }
+    static func menuImage(paused: Bool, status: String, isActive: Bool = true, attentionCount: Int = 0) -> NSImage {
+        if status == "error" || status == "reconnecting" || attentionCount > 0 { return attentionImage }
+        if isActive && (paused || status == "locked" || status == "paused") { return pausedImage }
         return image
     }
 

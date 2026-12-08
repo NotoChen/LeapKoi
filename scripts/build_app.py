@@ -54,7 +54,16 @@ def sdk_path():
 
 
 def ignored(_folder, names):
-    return {name for name in names if name == "__pycache__" or name.endswith(".pyc") or name in {"site-packages", "test", "tests", "idlelib", "turtledemo", "ensurepip"}}
+    excluded = set()
+    for name in names:
+        if (
+            name == "__pycache__"
+            or name.endswith((".pyc", ".a"))
+            or name in {"site-packages", "test", "tests", "idlelib", "turtledemo", "ensurepip", "tkinter", "pkgconfig"}
+            or name.startswith(("_tkinter", "libtcl", "libtk", "tcl8", "tcl9", "tk8", "tk9", "itcl", "tdbc", "thread3"))
+        ):
+            excluded.add(name)
+    return excluded
 
 
 def sign(path):
@@ -73,11 +82,21 @@ def verify_library_paths(path):
         if not line.startswith("\t"):
             continue
         dependency = line.strip().split(" (", 1)[0]
-        # LC_ID_DYLIB is this library's install name, not an external dependency.
         if dependency == own_id:
             continue
         if dependency.startswith("/") and not dependency.startswith(("/usr/lib/", "/System/Library/")):
             raise RuntimeError(f"组件不能独立运行：{path.name} 依赖 {dependency}。请使用 uv 的可移植 Python 构建。")
+    # Also ensure no host-specific absolute paths leaked into LC_RPATH.
+    load_cmds = subprocess.check_output(["otool", "-l", str(path)], text=True).splitlines()
+    in_rpath = False
+    for line in load_cmds:
+        stripped = line.strip()
+        if stripped.startswith("cmd "):
+            in_rpath = stripped == "cmd LC_RPATH"
+        elif in_rpath and stripped.startswith("path "):
+            rpath = stripped.removeprefix("path ").split(" (", 1)[0].strip()
+            if rpath.startswith("/") and not rpath.startswith(("/usr/lib", "/System/Library", "/Library/Developer", "/Applications/Xcode")):
+                raise RuntimeError(f"组件包含宿主机 RPATH：{path.name} -> {rpath}")
 
 
 def verify_architecture(path, architecture):
@@ -105,10 +124,12 @@ def main():
     parser.add_argument("--dmg", action="store_true")
     parser.add_argument("--tag", help="Verify that a release tag matches Info.plist")
     parser.add_argument("--components-dir", type=Path, help="Directory prepared by prepare_components.py")
+    parser.add_argument("--update-repo-icons", action="store_true", help="Also overwrite tracked Resources icons")
     parser.add_argument("--output", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
     if platform.system() != "Darwin" or platform.machine() not in {"arm64", "x86_64"}:
         raise RuntimeError("构建需要 Apple Silicon 或 Intel Mac")
+    arch = platform.machine()
     version, build = app_metadata()
     if args.tag:
         verify_tag(args.tag, version)
@@ -117,8 +138,8 @@ def main():
         raise RuntimeError(f"发行构建需要 Python {lock['python']}，当前为 {platform.python_version()}")
     sdk = sdk_path()
     if not args.skip_build:
-        run(["swift", "build", "--sdk", sdk, "-c", args.configuration, "-j", "2"], cwd=ROOT)
-    bin_path = Path(subprocess.check_output(["swift", "build", "--show-bin-path", "--sdk", sdk, "-c", args.configuration], cwd=ROOT, text=True).strip())
+        run(["swift", "build", "--sdk", sdk, "--arch", arch, "-c", args.configuration, "-j", "2"], cwd=ROOT)
+    bin_path = Path(subprocess.check_output(["swift", "build", "--show-bin-path", "--sdk", sdk, "--arch", arch, "-c", args.configuration], cwd=ROOT, text=True).strip())
     binary = bin_path / "LeapKoi"
     if not binary.is_file():
         raise RuntimeError(f"编译产物不存在：{binary}")
@@ -139,18 +160,19 @@ def main():
     (runtime / "bin").mkdir(parents=True)
     executable = Path(sys.executable).resolve()
     shutil.copy2(executable, runtime / "bin" / executable.name)
-    (runtime / "bin/python3").symlink_to(executable.name)
+    if executable.name != "python3":
+        (runtime / "bin/python3").symlink_to(executable.name)
     shutil.copytree(runtime_source / "lib", runtime / "lib", symlinks=True, ignore=ignored)
     components = resources / "bin"
     components.mkdir(exist_ok=True)
-    manifest = {"app_version": version, "app_build": build, "architecture": platform.machine(),
+    manifest = {"app_version": version, "app_build": build, "architecture": arch,
                 "python": platform.python_version(), "components": {}}
     for name in ("dws", "glab"):
         location = args.components_dir / name if args.components_dir else shutil.which(name)
         if not location or not Path(location).is_file():
             raise RuntimeError(f"缺少构建组件 {name}，请先按官方方式安装")
         source = Path(location).resolve()
-        verify_architecture(source, platform.machine())
+        verify_architecture(source, arch)
         target = components / name
         copy_executable(source, target)
         component_version = run([source, "version"], capture_output=True, text=True).stdout.strip()
@@ -163,12 +185,16 @@ def main():
 
     licenses = resources / "Licenses"
     licenses.mkdir(exist_ok=True)
+    local_licenses = ROOT / "Resources/Licenses"
     python_license = runtime_source / f"lib/python{sys.version_info.major}.{sys.version_info.minor}/LICENSE.txt"
     if python_license.exists():
         shutil.copy2(python_license, licenses / "Python-LICENSE.txt")
+    elif (local_licenses / "Python-LICENSE.txt").exists():
+        shutil.copy2(local_licenses / "Python-LICENSE.txt", licenses / "Python-LICENSE.txt")
+    else:
+        raise RuntimeError("缺少 Python 许可证文件")
     urls = {("DWS" if name == "dws" else name) + "-LICENSE.txt": value["license_url"]
             for name, value in lock["components"].items()}
-    local_licenses = ROOT / "Resources/Licenses"
     for name, url in urls.items():
         target = licenses / name
         if target.exists():
@@ -177,14 +203,14 @@ def main():
         if cached.exists():
             shutil.copy2(cached, target)
             continue
-        try:
-            with urllib.request.urlopen(url, timeout=30) as response:
-                target.write_bytes(response.read())
-        except OSError as error:
-            print(f"警告：无法下载许可证 {name}：{error}", flush=True)
+        with urllib.request.urlopen(url, timeout=30) as response:
+            target.write_bytes(response.read())
 
-    icon = ROOT / "Resources/AppIcon.icns"
-    menu_mark = ROOT / "Resources/MenuBarKoi.png"
+    # Generate icons in .cache/ so normal builds never dirty tracked repo files.
+    generated_dir = ROOT / ".cache/generated-icons"
+    generated_dir.mkdir(parents=True, exist_ok=True)
+    icon = generated_dir / "AppIcon.icns"
+    menu_mark = generated_dir / "MenuBarKoi.png"
     iconset = ROOT / ".cache/AppIcon.iconset"
     iconset.mkdir(parents=True, exist_ok=True)
     icon_generator = ROOT / ".cache/create-icon"
@@ -193,6 +219,9 @@ def main():
     run(["iconutil", "-c", "icns", iconset, "-o", icon])
     shutil.copy2(icon, resources / "AppIcon.icns")
     shutil.copy2(menu_mark, resources / "MenuBarKoi.png")
+    if args.update_repo_icons:
+        shutil.copy2(icon, ROOT / "Resources/AppIcon.icns")
+        shutil.copy2(menu_mark, ROOT / "Resources/MenuBarKoi.png")
 
     print("正在签名应用及内置组件", flush=True)
     for path in sorted(resources.rglob("*"), key=lambda p: len(p.parts), reverse=True):
@@ -201,25 +230,25 @@ def main():
         with path.open("rb") as handle:
             magic = handle.read(4)
         if magic in MACHO_MAGIC:
-            verify_architecture(path, platform.machine())
+            verify_architecture(path, arch)
             if path.suffix == ".dylib":
                 run(["install_name_tool", "-id", "@rpath/" + path.name, path], capture_output=True)
             verify_library_paths(path)
             sign(path)
     sign(contents / "MacOS/LeapKoi")
-    verify_architecture(contents / "MacOS/LeapKoi", platform.machine())
+    verify_architecture(contents / "MacOS/LeapKoi", arch)
     sign(app)
     run(["codesign", "--verify", "--deep", "--strict", app], stdout=subprocess.DEVNULL)
-    probe = run([runtime / "bin/python3", "-B", "-c", "import json,ssl,fcntl,subprocess,threading,queue,ctypes; print('内置 Python 可用')"], env={"PATH": "/usr/bin:/bin", "PYTHONNOUSERSITE": "1"}, cwd="/tmp", capture_output=True, text=True)
+    probe = run([runtime / "bin/python3", "-B", "-c", "import json,ssl,fcntl,sqlite3,subprocess,threading,queue,ctypes; print('内置 Python 可用')"], env={"PATH": "/usr/bin:/bin", "PYTHONNOUSERSITE": "1"}, cwd="/tmp", capture_output=True, text=True)
     print(probe.stdout.strip())
     print(f"应用已构建：{app}")
     if args.zip:
-        archive = app.parent / f"LeapKoi-{version}-macos-{platform.machine()}.zip"
+        archive = app.parent / f"LeapKoi-{version}-macos-{arch}.zip"
         if archive.exists(): archive.unlink()
         run(["ditto", "-c", "-k", "--keepParent", app, archive])
         print(f"分发包：{archive}")
     if args.dmg:
-        disk_image = app.parent / f"LeapKoi-{version}-macos-{platform.machine()}.dmg"
+        disk_image = app.parent / f"LeapKoi-{version}-macos-{arch}.dmg"
         create_dmg(app, disk_image, version)
         print(f"安装映像：{disk_image}")
 

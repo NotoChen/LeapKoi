@@ -3,12 +3,10 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes
 from dataclasses import dataclass, field
 from datetime import datetime
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -21,15 +19,44 @@ import sys
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
-from urllib.parse import quote, unquote, urlsplit
+
+from errors import (
+    ANSI_ESCAPE_RE,
+    AutomationError,
+    MAX_ERROR_DETAIL_LENGTH,
+    ProcessingStopped,
+    SENSITIVE_VALUE_RE,
+    classify_command_error,
+    compact_error_detail,
+    dws_error_payload,
+    dws_listener_error_reason,
+    friendly_command_error,
+    known_terminal_command_error,
+    redact_sensitive_text,
+)
+from mr_links import (
+    DEFAULT_GITLAB_HOST,
+    EVENT_KEY,
+    MAX_URLS,
+    MRRef,
+    PROJECT_COMPONENT_RE,
+    RecentKeys,
+    TRAILING_URL_PUNCTUATION,
+    URL_RE,
+    event_key,
+    event_matches,
+    extract_mr_refs,
+    extract_mr_refs_from_message,
+    normalize_gitlab_hostname,
+    parse_mr_url,
+    quoted_message,
+    validate_gitlab_web_url,
+)
 
 
 DEFAULT_APPROVAL_GROUP_NAME = "代码审批"
 DEFAULT_SENDER_GROUP_NAME = "向钱冲"
-DEFAULT_GITLAB_HOST = "git2.superboss.cc"
-EVENT_KEY = "user_im_message_receive_at"
 RECEIVED_REACTION = "OK"
-MAX_URLS = 30
 MAX_CONCURRENT_MRS = 3
 QUEUE_SIZE = 100
 RECENT_MESSAGE_LIMIT = 2048
@@ -42,33 +69,12 @@ MERGE_VERIFY_INTERVAL_SECONDS = 2
 MERGE_IN_PROGRESS_STATE = "locked"
 RETRY_ATTEMPTS = 3
 RETRY_DELAYS_SECONDS = (2, 5)
-MAX_ERROR_DETAIL_LENGTH = 500
 LOCK_POLL_INTERVAL_SECONDS = 1
 LOCK_STATE_TIMEOUT_SECONDS = 5
 RECONNECT_DELAYS = (2, 5, 10, 20, 30)
 DWS_BUS_STOP_TIMEOUT_SECONDS = 10
 MAX_DWS_STATUS_LINES = 30
 MAX_NOTIFICATION_LENGTH = 220
-URL_RE = re.compile(r"https?://[^\s<>\"']+")
-PROJECT_COMPONENT_RE = re.compile(r"[A-Za-z0-9_.-]+")
-TRAILING_URL_PUNCTUATION = ").,;:!?]}>,，。；：！？）】》"
-
-
-class AutomationError(RuntimeError):
-    def __init__(
-        self,
-        message: str,
-        detail: str = "",
-        *,
-        retryable: bool = False,
-    ) -> None:
-        super().__init__(message)
-        self.detail = detail
-        self.retryable = retryable
-
-
-class ProcessingStopped(RuntimeError):
-    """当前监听正在停止，任务不应继续产生外部副作用。"""
 
 
 class Console:
@@ -254,6 +260,23 @@ class ScreenLockGuard:
                 self.console.success("电脑已解锁，恢复审批任务")
         return locked
 
+    def close(self) -> None:
+        with self._native_session_lock:
+            key = self._screen_locked_key
+            cf = self._core_foundation
+            self._screen_locked_key = None
+        if key and cf is not None:
+            try:
+                cf.CFRelease(key)
+            except Exception:
+                pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
     def wait_until_unlocked(
         self,
         stop_event: threading.Event,
@@ -270,245 +293,46 @@ class ScreenLockGuard:
         return False
 
 
-class Notifier:
-    def __init__(self, enabled: bool, console: Console) -> None:
-        self.enabled = enabled
-        self.console = console
-        self._osascript = Path("/usr/bin/osascript")
-
-    def send(self, title: str, message: str, subtitle: str = "") -> bool:
-        if not self.enabled:
-            return False
-        if sys.platform != "darwin" or not self._osascript.is_file():
-            self.console.warning("当前系统不支持 macOS 系统通知")
-            return False
-
-        compact_message = " ".join(message.split())[:MAX_NOTIFICATION_LENGTH]
-        script = """
-on run argv
-    set notificationTitle to item 1 of argv
-    set notificationBody to item 2 of argv
-    set notificationSubtitle to item 3 of argv
-    if notificationSubtitle is "" then
-        display notification notificationBody with title notificationTitle
-    else
-        display notification notificationBody with title notificationTitle subtitle notificationSubtitle
-    end if
-end run
-"""
-        try:
-            completed = subprocess.run(
-                [str(self._osascript), "-e", script, title, compact_message, subtitle],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError) as error:
-            self.console.debug(f"系统通知发送异常：{error}")
-            return False
-        if completed.returncode != 0:
-            self.console.debug(
-                "系统通知发送失败："
-                + ((completed.stderr or "").strip() or f"退出码 {completed.returncode}")
-            )
-            return False
-        return True
-
-
 def command_text(command: Sequence[str]) -> str:
     return " ".join(shlex.quote(part) for part in command)
 
 
-ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-SENSITIVE_VALUE_RE = re.compile(
-    r"(?i)(?:"
-    r"glpat-|glrt-|gloas-|gldt-|glcbt-|glptt-|glsoat-|glffct-|glft-|"
-    r"private-token\s*[:=]\s*|"
-    r"authorization\s*[:=]\s*(?:bearer\s+)?|"
-    r"bearer\s+|"
-    r"token[=: ]+|password[=: ]+|secret[=: ]+"
-    r")[^\s,;]+"
-)
-
-
-def compact_error_detail(detail: str) -> str:
-    cleaned = ANSI_ESCAPE_RE.sub("", detail or "")
-    cleaned = SENSITIVE_VALUE_RE.sub("[已隐藏敏感信息]", cleaned)
-    compact = " ".join(cleaned.split())
-    if len(compact) > MAX_ERROR_DETAIL_LENGTH:
-        return compact[:MAX_ERROR_DETAIL_LENGTH] + "..."
-    return compact
-
-
-def classify_command_error(output: str) -> tuple[str, bool]:
-    lowered = output.lower()
-    if any(word in lowered for word in ("401", "unauthorized", "authentication failed")):
-        return "认证失败", False
-    if any(word in lowered for word in ("403", "forbidden", "permission denied", "not allowed")):
-        return "权限不足", False
-    if any(
-        word in lowered
-        for word in (
-            "could not resolve host",
-            "connection refused",
-            "connection reset",
-            "network error",
-            "network is unreachable",
-            "no such host",
-            "temporary failure",
-            "timed out",
-            "timeout",
-            "unexpected eof",
-            "broken pipe",
-            "tls handshake",
-        )
-    ):
-        return "临时网络故障", True
-    if any(
-        word in lowered
-        for word in ("429", "too many requests", "rate limit", "rate_limit")
-    ):
-        return "服务端限流", True
-    if re.search(r"\b(?:400|422)\b", lowered) or any(
-        word in lowered for word in ("bad request", "unprocessable entity")
-    ):
-        return "请求参数或当前状态不合法", False
-    if any(
-        word in lowered
-        for word in ("500", "502", "503", "504", "internal server error", "bad gateway")
-    ):
-        return "GitLab 服务暂时不可用", True
-    if re.search(r"\b404\b", lowered) or "not found" in lowered:
-        return "MR 不存在或当前账号无权访问", False
-    if "sha" in lowered and any(
-        word in lowered for word in ("does not match", "mismatch", "changed")
-    ):
-        return "代码版本已经变化", False
-    if any(
-        word in lowered
-        for word in ("conflict", "cannot be merged", "cannot_be_merged")
-    ):
-        return "合并请求存在冲突或当前不可合并", False
-    if any(word in lowered for word in ("pipeline", "ci job", "checks failed")):
-        return "流水线或检查条件尚未满足", False
-    if any(word in lowered for word in ("merge request is closed", "already closed")):
-        return "合并请求已经关闭", False
-    return "命令返回失败", False
-
-
-def known_terminal_command_error(output: str) -> bool:
-    """Return whether a command failure is definitely not worth retrying."""
-    reason, _retryable = classify_command_error(output)
-    return reason in {
-        "认证失败",
-        "权限不足",
-        "请求参数或当前状态不合法",
-        "MR 不存在或当前账号无权访问",
-        "代码版本已经变化",
-        "合并请求存在冲突或当前不可合并",
-        "流水线或检查条件尚未满足",
-        "合并请求已经关闭",
-    }
-
-
-def friendly_command_error(description: str, output: str, returncode: int) -> str:
-    reason, _retryable = classify_command_error(output)
-    detail = compact_error_detail(output)
-    message = f"{description}失败：{reason}（退出码 {returncode}）"
-    if detail:
-        message += f"；返回信息：{detail}"
-    return message
-
-
-def dws_error_payload(output: str) -> Mapping[str, Any] | None:
-    decoder = json.JSONDecoder()
-    for index, character in enumerate(output):
-        if character != "{":
-            continue
-        try:
-            payload, _end = decoder.raw_decode(output[index:])
-        except json.JSONDecodeError:
-            continue
-        if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
-            return payload["error"]
-    return None
-
-
-def dws_listener_error_reason(output: str, returncode: int) -> tuple[str, bool, bool]:
-    lowered = output.lower()
-    stale_bus = all(
-        marker in lowered
-        for marker in (
-            "discover bus",
-            "inspect socket directory",
-            "no such file or directory",
-            "bus child reported startup failure",
-        )
-    )
-    if stale_bus:
-        return "DWS 升级后残留的旧事件总线与当前版本不兼容", True, True
-    if "terminal_hold" in lowered:
-        return "DWS 已触发订阅保护，请按返回的允许重试时间稍后再启动", False, False
-    if "cooldown" in lowered or "in_flight" in lowered:
-        return "DWS 正在创建或冷却同一订阅，请稍后再启动", False, False
-    if any(
-        marker in lowered
-        for marker in ("auth_refresh_failed", "unauthorized", "authentication failed")
-    ):
-        return "DWS 登录状态已失效，请重新登录", False, False
-    if any(
-        marker in lowered
-        for marker in (
-            "network error",
-            "connection reset",
-            "connection closed",
-            "network is unreachable",
-            "no such host",
-            "timed out",
-            "timeout",
-        )
-    ):
-        return "钉钉网络连接暂时不可用", False, True
-
-    error = dws_error_payload(output)
-    if error is not None:
-        category = str(error.get("category") or "").strip()
-        retryable = error.get("retryable") is True
-        if category == "auth":
-            return "DWS 登录或身份认证失败", False, retryable
-        if category == "validation":
-            return "DWS 监听参数与当前版本不兼容", False, retryable
-        if category == "api":
-            return "钉钉服务端拒绝了监听请求", False, retryable
-        if category == "internal":
-            return "DWS 内部运行异常", False, retryable
-    return f"DWS 监听进程异常退出（退出码 {returncode}）", False, False
-
-
 def _terminate_process(process: subprocess.Popen[str]) -> None:
-    """Best-effort termination with a bounded escalation to SIGKILL."""
+    """Best-effort termination of the process group with bounded SIGKILL escalation."""
     if process.poll() is not None:
         return
     try:
-        process.terminate()
-    except OSError:
-        pass
+        os.killpg(process.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            process.terminate()
+        except OSError:
+            pass
     try:
         process.wait(timeout=1)
         return
     except subprocess.TimeoutExpired:
         pass
     try:
-        process.kill()
-    except OSError:
-        pass
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            process.kill()
+        except OSError:
+            pass
     try:
         process.wait(timeout=2)
     except subprocess.TimeoutExpired:
         pass
+
+
+def _close_process_pipes(process: subprocess.Popen[str]) -> None:
+    for stream in (process.stdout, process.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
 
 
 def run_command(
@@ -533,6 +357,7 @@ def run_command(
             stderr=subprocess.PIPE,
             text=True,
             env=dict(env) if env is not None else None,
+            start_new_session=True,
         )
     except OSError as error:
         raise AutomationError(f"{description}无法启动：{error}") from error
@@ -558,16 +383,19 @@ def run_command(
     except subprocess.SubprocessError as error:
         _terminate_process(process)
         raise AutomationError(f"{description}执行异常：{error}") from error
+    finally:
+        _close_process_pipes(process)
 
     if process.returncode != 0:
-        detail = "\n".join(
+        raw_detail = "\n".join(
             part for part in ((stderr or "").strip(), (stdout or "").strip()) if part
         )
-        _reason, retryable = classify_command_error(detail)
-        if retryable_unknown and not known_terminal_command_error(detail):
+        detail = redact_sensitive_text(raw_detail)
+        _reason, retryable = classify_command_error(raw_detail)
+        if retryable_unknown and not known_terminal_command_error(raw_detail):
             retryable = True
         raise AutomationError(
-            friendly_command_error(description, detail, process.returncode or 1),
+            friendly_command_error(description, raw_detail, process.returncode or 1),
             detail,
             retryable=retryable,
         )
@@ -658,27 +486,6 @@ def format_gitlab_time(value: str) -> str:
     except ValueError:
         return value
     return parsed.astimezone().strftime("%Y-%m-%d %H:%M")
-
-
-@dataclass(frozen=True)
-class MRRef:
-    project_path: str
-    iid: int
-    url: str
-    gitlab_host: str = DEFAULT_GITLAB_HOST
-
-    @property
-    def key(self) -> str:
-        return f"{self.project_path}!{self.iid}"
-
-    @property
-    def repo_url(self) -> str:
-        return f"https://{self.gitlab_host}/{self.project_path}"
-
-    @property
-    def api_base(self) -> str:
-        encoded = quote(self.project_path, safe="")
-        return f"projects/{encoded}/merge_requests/{self.iid}"
 
 
 @dataclass(frozen=True)
@@ -935,225 +742,6 @@ class MessageTask:
     refs: tuple[MRRef, ...]
 
 
-class RecentKeys:
-    def __init__(self, limit: int) -> None:
-        self.limit = limit
-        self._values: OrderedDict[str, None] = OrderedDict()
-        self._lock = threading.Lock()
-
-    def contains(self, key: str) -> bool:
-        with self._lock:
-            return key in self._values
-
-    def add_if_new(self, key: str) -> bool:
-        with self._lock:
-            if key in self._values:
-                self._values.move_to_end(key)
-                return False
-            self._values[key] = None
-            while len(self._values) > self.limit:
-                self._values.popitem(last=False)
-            return True
-
-    def forget(self, key: str) -> None:
-        with self._lock:
-            self._values.pop(key, None)
-
-
-def parse_mr_url(raw_url: str, gitlab_host: str = DEFAULT_GITLAB_HOST) -> MRRef:
-    try:
-        trusted_host = normalize_gitlab_hostname(gitlab_host)
-    except ValueError as error:
-        raise AutomationError(f"GitLab 主机名格式不正确：{gitlab_host}") from error
-    candidate = raw_url.rstrip(TRAILING_URL_PUNCTUATION)
-    parsed = urlsplit(candidate)
-    if parsed.scheme.lower() != "https":
-        raise AutomationError(f"只接受 HTTPS GitLab 合并请求链接：{candidate}")
-    try:
-        parsed_port = parsed.port
-    except ValueError as error:
-        raise AutomationError(f"GitLab 链接端口格式错误：{candidate}") from error
-    if (
-        parsed.hostname != trusted_host
-        or parsed_port not in (None, 443)
-        or parsed.username is not None
-        or parsed.password is not None
-    ):
-        raise AutomationError(f"不是受信任的 GitLab 地址：{candidate}")
-
-    parts = [unquote(part) for part in parsed.path.split("/") if part]
-    try:
-        marker = parts.index("merge_requests")
-    except ValueError:
-        raise AutomationError(f"合并请求链接不完整：{candidate}") from None
-    if marker + 1 >= len(parts) or not parts[marker + 1].isdigit():
-        raise AutomationError(f"合并请求链接不完整：{candidate}")
-
-    project_parts = parts[:marker]
-    if project_parts and project_parts[-1] == "-":
-        project_parts = project_parts[:-1]
-    if len(project_parts) < 2:
-        raise AutomationError(f"合并请求项目路径不完整：{candidate}")
-    if not all(PROJECT_COMPONENT_RE.fullmatch(part) for part in project_parts):
-        raise AutomationError(f"合并请求项目路径包含不支持的字符：{candidate}")
-    # GitLab appends subroutes such as /diffs, /commits or /pipelines when a
-    # link is copied from a tab. The MR identity is the iid, not the tab.
-    if not all(PROJECT_COMPONENT_RE.fullmatch(part) for part in parts[marker + 2:]):
-        raise AutomationError(f"合并请求链接包含不支持的路径：{candidate}")
-
-    project_path = "/".join(project_parts)
-    iid = int(parts[marker + 1])
-    return MRRef(
-        project_path=project_path,
-        iid=iid,
-        # GitLab versions use different browser routes. The original validated
-        # link remains usable; API routing and deduplication use project_path/iid.
-        url=candidate,
-        gitlab_host=trusted_host,
-    )
-
-
-def extract_mr_refs(
-    content: str,
-    gitlab_host: str = DEFAULT_GITLAB_HOST,
-    max_urls: int | None = None,
-) -> tuple[MRRef, ...]:
-    limit = MAX_URLS if max_urls is None else max_urls
-    raw_urls = URL_RE.findall(content)
-    if not raw_urls:
-        raise AutomationError("消息中没有发现合并请求链接")
-
-    refs: list[MRRef] = []
-    seen: set[str] = set()
-    errors: list[str] = []
-    suspicious_gitlab_url = False
-
-    for raw_url in raw_urls:
-        candidate = raw_url.rstrip(TRAILING_URL_PUNCTUATION)
-        parsed = urlsplit(candidate)
-        hostname = parsed.hostname or ""
-        if hostname == gitlab_host:
-            try:
-                ref = parse_mr_url(candidate, gitlab_host)
-            except AutomationError as error:
-                # A commit, issue or pipeline link must not fail a message that
-                # also contains valid MR links. Only malformed MR-looking
-                # links are treated as errors for the whole message.
-                if "merge_requests" in parsed.path:
-                    errors.append(str(error))
-                continue
-            if ref.key not in seen:
-                seen.add(ref.key)
-                refs.append(ref)
-            continue
-        if hostname and gitlab_host.startswith(hostname):
-            suspicious_gitlab_url = True
-
-    if suspicious_gitlab_url:
-        errors.append("发现疑似被截断的 GitLab 链接")
-    if errors:
-        raise AutomationError("整条消息预检失败：" + "；".join(errors))
-    if not refs:
-        raise AutomationError("消息中没有可处理的公司 GitLab 合并请求链接")
-    if len(refs) > limit:
-        raise AutomationError(f"单条消息包含 {len(refs)} 个 MR，超过上限 {limit}")
-    return tuple(refs)
-
-
-def extract_mr_refs_from_message(
-    content: str,
-    message_detail: Mapping[str, Any] | None = None,
-    gitlab_host: str = DEFAULT_GITLAB_HOST,
-    max_urls: int | None = None,
-) -> tuple[tuple[MRRef, ...], bool]:
-    """从当前消息和引用上下文中提取 MR，返回是否使用了引用内容。"""
-    contents: list[str] = [content]
-    seen_contents = {content}
-    used_quote = False
-    current: Mapping[str, Any] | None = message_detail
-    visited_message_ids: set[str] = set()
-
-    while isinstance(current, Mapping):
-        detail_content = current.get("content")
-        if isinstance(detail_content, str) and detail_content not in seen_contents:
-            contents.append(detail_content)
-            seen_contents.add(detail_content)
-
-        quoted = quoted_message(current)
-        if not isinstance(quoted, Mapping):
-            break
-        quoted_id = str(
-            quoted.get("openMessageId")
-            or quoted.get("open_message_id")
-            or ""
-        ).strip()
-        if quoted_id:
-            if quoted_id in visited_message_ids:
-                break
-            visited_message_ids.add(quoted_id)
-        quoted_content = quoted.get("content")
-        if isinstance(quoted_content, str):
-            if quoted_content not in seen_contents:
-                contents.append(quoted_content)
-                seen_contents.add(quoted_content)
-            used_quote = True
-        current = quoted
-
-    return extract_mr_refs("\n".join(contents), gitlab_host, max_urls), used_quote
-
-
-def quoted_message(value: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    """Return a quoted message from either flattened or raw DWS payloads."""
-    for key in ("quoted_message", "quotedMessage"):
-        quoted = value.get(key)
-        if isinstance(quoted, Mapping):
-            return quoted
-    return None
-
-
-def normalize_gitlab_hostname(value: str) -> str:
-    """Normalize a DNS hostname and reject values that cannot be a host."""
-    if not isinstance(value, str):
-        raise ValueError("GitLab 地址必须是文本")
-    normalized = value.strip().lower()
-    if not normalized or len(normalized) > 253 or normalized.startswith(".") or normalized.endswith("."):
-        raise ValueError("GitLab 主机名格式不正确")
-    if ".." in normalized:
-        raise ValueError("GitLab 主机名格式不正确")
-    for label in normalized.split("."):
-        if not 1 <= len(label) <= 63:
-            raise ValueError("GitLab 主机名格式不正确")
-        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label):
-            raise ValueError("GitLab 主机名格式不正确")
-    return normalized
-
-
-def event_key(event: Mapping[str, Any]) -> str:
-    value = str(event.get("event_id") or event.get("message_id") or "").strip()
-    if not value:
-        raise AutomationError("事件缺少唯一标识，无法安全处理")
-    return value
-
-
-def event_matches(
-    event: Mapping[str, Any],
-    allowed_senders: Mapping[str, ContactCandidate],
-    approval_group_id: str,
-) -> tuple[bool, str]:
-    if str(event.get("type") or EVENT_KEY) != EVENT_KEY:
-        return False, "不是 @我 消息事件"
-    if str(event.get("conversation_id") or "") != approval_group_id:
-        return False, "不是目标审批群"
-    sender_id = str(event.get("sender_open_dingtalk_id") or "")
-    if sender_id not in allowed_senders:
-        return False, "发送人不在允许名单中"
-    if not str(event.get("message_id") or "").strip():
-        return False, "缺少消息 ID"
-    if not isinstance(event.get("content"), str):
-        return False, "缺少消息正文"
-    return True, ""
-
-
 class GlabClient:
     def __init__(
         self,
@@ -1214,7 +802,14 @@ class GlabClient:
             env["GITLAB_TOKEN"] = self.leader_token
         return env
 
-    def api(self, endpoint: str, description: str, use_leader: bool = False) -> Any:
+    def api(
+        self,
+        endpoint: str,
+        description: str,
+        use_leader: bool = False,
+        *,
+        attempts: int | None = None,
+    ) -> Any:
         completed = run_read_command(
             [
                 self.executable,
@@ -1228,7 +823,7 @@ class GlabClient:
             env=self.environment(use_leader),
             timeout=self.command_timeout,
             stop_event=self.stop_event,
-            attempts=self.retry_attempts,
+            attempts=self.retry_attempts if attempts is None else attempts,
             retry_delays=self.retry_delays,
         )
         return parse_json_output(completed, description)
@@ -1302,7 +897,7 @@ class GlabClient:
             changes_count=str(payload.get("changes_count") or ""),
             created_at=str(payload.get("created_at") or ""),
             updated_at=str(payload.get("updated_at") or ""),
-            web_url=web_url.strip() if isinstance(web_url, str) and web_url.strip() else ref.url,
+            web_url=validate_gitlab_web_url(web_url, self.hostname, fallback=ref.url),
         )
 
     def details(self, ref: MRRef, use_leader: bool = False) -> MRDetails:
@@ -1620,7 +1215,8 @@ class DwsClient:
         except OSError as error:
             return False, f"无法停止旧 DWS 事件总线 {pid}：{error}"
 
-        deadline = time.monotonic() + DWS_BUS_STOP_TIMEOUT_SECONDS
+        stop_budget = min(float(DWS_BUS_STOP_TIMEOUT_SECONDS), max(1.0, float(timeout)))
+        deadline = time.monotonic() + stop_budget
         while time.monotonic() < deadline:
             try:
                 os.kill(pid, 0)
@@ -1629,57 +1225,78 @@ class DwsClient:
             except OSError as error:
                 return False, f"无法确认旧 DWS 事件总线 {pid} 的状态：{error}"
             time.sleep(0.2)
-        return False, f"旧 DWS 事件总线 {pid} 在 {DWS_BUS_STOP_TIMEOUT_SECONDS} 秒内未退出"
+        return False, f"旧 DWS 事件总线 {pid} 在 {stop_budget:g} 秒内未退出"
 
     def search_groups(self, query: str) -> list[GroupCandidate]:
-        completed = run_read_command(
-            self.command(
-                "chat",
-                "search",
-                "--query",
-                query,
-                "--limit",
-                "20",
-                "--cursor",
-                "0",
-                "--format",
-                "json",
-            ),
-            console=self.console,
-            description=f"查找群聊 {query}",
-            timeout=self.command_timeout,
-            stop_event=self.stop_event,
-        )
-        payload = parse_json_output(completed, f"查找群聊 {query}")
-        if not isinstance(payload, dict) or payload.get("success") is not True:
-            raise AutomationError(f"查找群聊 {query} 返回失败")
-        result = payload.get("result")
-        if not isinstance(result, dict):
-            raise AutomationError(f"查找群聊 {query} 返回格式异常")
-        raw_groups = result.get("groups") or []
-        if not isinstance(raw_groups, list):
-            raise AutomationError(f"查找群聊 {query} 返回格式异常")
-
         groups: list[GroupCandidate] = []
-        for item in raw_groups:
-            if not isinstance(item, dict):
-                continue
-            raw_count = item.get("memberCount")
-            try:
-                member_count = int(raw_count) if raw_count is not None else None
-            except (TypeError, ValueError):
-                member_count = None
-            groups.append(
-                GroupCandidate(
-                    title=str(item.get("title") or "").strip(),
-                    open_conversation_id=str(
-                        item.get("openConversationId")
-                        or item.get("openconversationId")
-                        or ""
-                    ).strip(),
-                    member_count=member_count,
-                )
+        seen_ids: set[str] = set()
+        cursor = "0"
+        visited_cursors: set[str] = set()
+        max_pages = 5
+        while len(visited_cursors) < max_pages:
+            if cursor in visited_cursors:
+                break
+            visited_cursors.add(cursor)
+            completed = run_read_command(
+                self.command(
+                    "chat",
+                    "search",
+                    "--query",
+                    query,
+                    "--limit",
+                    "20",
+                    "--cursor",
+                    cursor,
+                    "--format",
+                    "json",
+                ),
+                console=self.console,
+                description=f"查找群聊 {query}",
+                timeout=self.command_timeout,
+                stop_event=self.stop_event,
+                attempts=self.retry_attempts,
+                retry_delays=self.retry_delays,
             )
+            payload = parse_json_output(completed, f"查找群聊 {query}")
+            if not isinstance(payload, dict) or payload.get("success") is not True:
+                raise AutomationError(f"查找群聊 {query} 返回失败")
+            result = payload.get("result")
+            if not isinstance(result, dict):
+                raise AutomationError(f"查找群聊 {query} 返回格式异常")
+            raw_groups = result.get("groups") or []
+            if not isinstance(raw_groups, list):
+                raise AutomationError(f"查找群聊 {query} 返回格式异常")
+
+            for item in raw_groups:
+                if not isinstance(item, dict):
+                    continue
+                open_id = str(
+                    item.get("openConversationId")
+                    or item.get("openconversationId")
+                    or ""
+                ).strip()
+                if open_id and open_id in seen_ids:
+                    continue
+                if open_id:
+                    seen_ids.add(open_id)
+                raw_count = item.get("memberCount")
+                try:
+                    member_count = int(raw_count) if raw_count is not None else None
+                except (TypeError, ValueError):
+                    member_count = None
+                groups.append(
+                    GroupCandidate(
+                        title=str(item.get("title") or "").strip(),
+                        open_conversation_id=open_id,
+                        member_count=member_count,
+                    )
+                )
+            if result.get("hasMore") is not True:
+                break
+            next_cursor = str(result.get("nextCursor") or "").strip()
+            if not next_cursor or next_cursor == cursor:
+                break
+            cursor = next_cursor
         return groups
 
     def resolve_group(self, group_name: str) -> GroupCandidate:
@@ -1719,6 +1336,8 @@ class DwsClient:
             description="查询当前钉钉用户",
             timeout=self.command_timeout,
             stop_event=self.stop_event,
+            attempts=self.retry_attempts,
+            retry_delays=self.retry_delays,
         )
         payload = parse_json_output(completed, "查询当前钉钉用户")
         if not isinstance(payload, dict) or payload.get("success") is not True:
@@ -1778,6 +1397,8 @@ class DwsClient:
                 description=f"查询{group_name}群成员",
                 timeout=self.command_timeout,
                 stop_event=self.stop_event,
+                attempts=self.retry_attempts,
+                retry_delays=self.retry_delays,
             )
             payload = parse_json_output(completed, f"查询{group_name}群成员")
             if not isinstance(payload, dict) or payload.get("success") is not True:
@@ -1864,6 +1485,8 @@ class DwsClient:
             description=f"按姓名查找 {query}",
             timeout=self.command_timeout,
             stop_event=self.stop_event,
+            attempts=self.retry_attempts,
+            retry_delays=self.retry_delays,
         )
         payload = parse_json_output(completed, f"按姓名查找 {query}")
         if not isinstance(payload, dict) or payload.get("success") is not True:
@@ -1933,6 +1556,8 @@ class DwsClient:
             description="查询钉钉消息及引用内容",
             timeout=self.command_timeout,
             stop_event=self.stop_event,
+            attempts=self.retry_attempts,
+            retry_delays=self.retry_delays,
         )
         payload = parse_json_output(completed, "查询钉钉消息及引用内容")
         if not isinstance(payload, dict) or payload.get("success") is not True:
@@ -1998,6 +1623,8 @@ class DwsClient:
             description="查询钉钉监听状态",
             timeout=self.command_timeout,
             stop_event=self.stop_event,
+            attempts=self.retry_attempts,
+            retry_delays=self.retry_delays,
         )
         return parse_json_output(completed, "查询钉钉监听状态")
 
@@ -2207,9 +1834,10 @@ class ApprovalEngine:
 
     def _approve_and_verify(self, plan: MRPlan) -> ApprovalInfo:
         first_attempt = True
+        attempted_write = False
 
         def attempt() -> ApprovalInfo:
-            nonlocal first_attempt
+            nonlocal first_attempt, attempted_write
             if first_attempt and plan.approvals is not None:
                 approvals = plan.approvals
                 first_attempt = False
@@ -2220,14 +1848,23 @@ class ApprovalEngine:
                 plan.actor.user_id in approvals.approved_by or approvals.user_has_approved
             )
             if actor_has_approved:
+                if attempted_write:
+                    approvals.actor_wrote = True
+                    approvals.approved_by.setdefault(plan.actor.user_id, plan.actor.name)
                 return approvals
 
             self._wait_until_unlocked("审批")
+            attempted_write = True
             try:
                 self.glab.approve(plan.ref, plan.details.sha, plan.use_leader)
                 approvals.actor_wrote = True
-            except AutomationError:
-                approvals = self.glab.approvals(plan.ref, plan.use_leader)
+            except AutomationError as approve_error:
+                try:
+                    approvals = self.glab.approvals(plan.ref, plan.use_leader)
+                except AutomationError as verify_error:
+                    if not approve_error.retryable:
+                        raise approve_error from verify_error
+                    raise self._verification_error(approve_error, verify_error) from verify_error
                 plan.third_party_approvers.update(self._third_party_names(approvals))
                 actor_has_approved = (
                     plan.actor.user_id in approvals.approved_by
@@ -2369,6 +2006,11 @@ class ApprovalEngine:
             except AutomationError as state_error:
                 raise AutomationError(f"{state_error}；{error}", error.detail) from error
             if not error.retryable:
+                raise
+            lowered_error = str(error).lower()
+            if any(marker in lowered_error for marker in ("服务端限流", "429", "connection refused", "无法解析")):
+                # Clearly rejected before GitLab could start merging; retry
+                # via retry_delays instead of polling _wait_until_merged.
                 raise
             initial = current
         else:
@@ -2732,7 +2374,13 @@ class ListenerRuntime:
         with self._process_lock:
             process = self._dws_process
         if process is not None and process.poll() is None:
-            process.terminate()
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
 
     def _reserve(self, refs: Sequence[MRRef]) -> bool:
         keys = {ref.key for ref in refs}
@@ -2814,13 +2462,15 @@ def ensure_dws_authentication(
     dws: DwsClient,
     *,
     console: Console,
-    allow_setup: bool,
+    allow_setup: bool = False,
 ) -> dict[str, Any]:
     try:
         payload = dws.auth_status()
     except AutomationError as error:
-        payload = {}
         console.debug(error.detail or str(error))
+        if error.retryable or "无法启动" in str(error) or "超时" in str(error):
+            raise
+        payload = {}
     authenticated = payload.get("authenticated") is True
     token_valid = payload.get("token_valid") is True
     if not authenticated or not token_valid:

@@ -20,13 +20,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         UNUserNotificationCenter.current().delegate = self
         model?.openSettingsWindow = { [weak self] in self?.showSettings() }
         model?.launch()
-        // macOS 15+ suppresses the window at the scene level. Keep the macOS 14
-        // fallback in the background until an explicit window action unhides it.
         if #unavailable(macOS 15), model?.settings.showWorkbenchOnLaunch != true {
             NSApp.hide(nil)
         }
-        // Development aid: open the workbench without touching the menu bar,
-        // so the data panel can be inspected while running from a terminal.
         if ProcessInfo.processInfo.environment["LEAPKOI_DEBUG_OPEN_WINDOW"] == "1" {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
                 guard let self else { return }
@@ -37,16 +33,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             }
         }
     }
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { false }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            NSApp.unhide(nil)
+            model?.openMainWindow?()
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        return true
+    }
+
     func applicationShouldSaveSecureApplicationState(_ app: NSApplication) -> Bool { false }
     func applicationShouldRestoreSecureApplicationState(_ app: NSApplication) -> Bool { false }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound])
+    }
+
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
         let taskId = response.notification.request.content.userInfo["task_id"] as? String ?? ""
         Task { @MainActor in self.model?.showTask(taskId); completionHandler() }
     }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let model else { return .terminateNow }
+        model.commitPendingSettings()
         if !model.client.isRunning { return .terminateNow }
         model.requestQuit { sender.reply(toApplicationShouldTerminate: true) }
         return .terminateLater
@@ -75,8 +92,6 @@ struct LeapKoiApp: App {
     }
 
     private var launchControlledWorkbench: some Scene {
-        // SceneBuilder has no buildEither. Its public availability wrapper keeps
-        // both versions the same scene type while preserving macOS 14 support.
         if #available(macOS 15, *) {
             return SceneBuilder.buildOptional(SceneBuilder.buildLimitedAvailability(
                 workbench.defaultLaunchBehavior(.suppressed).restorationBehavior(.disabled)
@@ -99,10 +114,17 @@ struct LeapKoiApp: App {
                     .keyboardShortcut(",", modifiers: .command)
             }
             CommandMenu("监听") {
-                Button("开始监听") { model.start() }.keyboardShortcut("r", modifiers: [.command, .shift]).disabled(model.isActive || model.isBusy)
-                Button(model.paused ? "恢复处理" : "暂停处理") { model.togglePause() }.keyboardShortcut("p", modifiers: [.command, .shift]).disabled(!model.isActive)
-                Button("停止监听") { model.stop() }.disabled(!model.isActive && !model.isBusy)
+                Button("开始监听") { model.start() }
+                    .keyboardShortcut("r", modifiers: [.command, .shift])
+                    .disabled(model.isActive || model.isBusy)
+                Button(model.paused ? "恢复处理" : "暂停处理") { model.togglePause() }
+                    .keyboardShortcut("p", modifiers: [.command, .shift])
+                    .disabled(!model.isActive)
+                Button("停止监听") { model.stop() }
+                    .disabled(!model.isActive && model.status != "starting")
                 Divider()
+                Button("清空待处理队列") { model.clearQueue() }
+                    .disabled(!model.isActive || model.queueCount == 0)
                 Button("查看运行详情") { model.openMainWindow?(); model.showDiagnostics = true }
             }
         }
@@ -114,11 +136,20 @@ private struct MenuBarIcon: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Image(nsImage: KoiMark.menuImage(paused: model.paused, status: model.status))
+        let icon = KoiMark.menuImage(
+            paused: model.paused,
+            status: model.status,
+            isActive: model.isActive,
+            attentionCount: model.stuckCount
+        )
+        let helpText = model.stuckCount > 0
+            ? "跃鲤 · \(model.effectiveRunTitle)（\(model.stuckCount) 条异常）"
+            : "跃鲤 · \(model.effectiveRunTitle)"
+        Image(nsImage: icon)
             .renderingMode(.template)
             .accessibilityLabel("跃鲤")
-            .accessibilityValue(statusTitle(model.status))
-            .help("跃鲤 · \(statusTitle(model.status))")
+            .accessibilityValue(model.effectiveRunTitle)
+            .help(helpText)
             .onAppear {
                 model.installMainWindowOpener {
                     NSApp.unhide(nil)

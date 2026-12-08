@@ -29,14 +29,17 @@ jobs:
           - arch: x86_64
             runner: macos-15-intel
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
-      - name: Prepare portable Python
+      - name: Select Xcode and prepare portable Python
         shell: bash
         run: |
+          if [[ -d /Applications/Xcode_26.3.app/Contents/Developer ]]; then
+            echo "DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer" >> "$GITHUB_ENV"
+            export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+          fi
           uv python install
           LEAPKOI_PYTHON="$(uv python find --managed-python)"
           echo "LEAPKOI_PYTHON=$LEAPKOI_PYTHON" >> "$GITHUB_ENV"
@@ -53,8 +56,11 @@ jobs:
           fi
       - name: Engine tests
         run: '"$LEAPKOI_PYTHON" -B -m unittest discover -s Tests/EngineTests -v'
-      - name: Configuration contract
-        run: '"$LEAPKOI_PYTHON" -B scripts/check_configuration.py'
+      - name: Configuration contract and standalone model checks
+        shell: bash
+        run: |
+          "$LEAPKOI_PYTHON" -B scripts/check_configuration.py
+          "$LEAPKOI_PYTHON" -B scripts/check_models.py
       - name: Native tests
         run: swift test -j 2
       - name: Download pinned components
@@ -64,9 +70,14 @@ jobs:
           "$LEAPKOI_PYTHON" -B scripts/build_app.py --configuration release --zip --dmg
           --components-dir ".cache/build-components/${{ matrix.arch }}"
       - name: Verify app and both archives
-        run: >-
-          "$LEAPKOI_PYTHON" -B scripts/check_bundle.py --app dist/跃鲤.app
-          --arch "${{ matrix.arch }}" --archives-dir dist
+        shell: bash
+        run: |
+          extra_args=(--strict-lock)
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            extra_args+=(--tag "$GITHUB_REF_NAME")
+          fi
+          "$LEAPKOI_PYTHON" -B scripts/check_bundle.py --app dist/跃鲤.app \
+            --arch "${{ matrix.arch }}" --archives-dir dist "${extra_args[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-${{ matrix.arch }}
@@ -100,14 +111,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          if gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft > release-state.txt 2>/dev/null; then
-            if [[ "$(cat release-state.txt)" != "true" ]]; then
+          set +e
+          status_output=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2>&1)
+          view_code=$?
+          set -e
+          if [[ $view_code -eq 0 ]]; then
+            if [[ "$status_output" != "true" ]]; then
               echo "Release $GITHUB_REF_NAME is already published; its installers will not be replaced."
               exit 1
             fi
-          else
+          elif echo "$status_output" | grep -qi "release not found"; then
             gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
               --title "跃鲤 $GITHUB_REF_NAME" --notes-file release-notes.md
+          else
+            echo "Unexpected error checking release $GITHUB_REF_NAME: $status_output" >&2
+            exit 1
           fi
           gh release upload "$GITHUB_REF_NAME" release-assets/* --clobber
           gh release edit "$GITHUB_REF_NAME" --draft=false --latest --notes-file release-notes.md

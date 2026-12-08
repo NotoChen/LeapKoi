@@ -2,41 +2,128 @@ import AppKit
 import ImageIO
 import SwiftUI
 
-private final class AvatarRedirectGuard: NSObject, URLSessionTaskDelegate {
+private final class BoundedAvatarLoader: NSObject, URLSessionDataDelegate {
+    private let lock = NSLock()
+    private var buffers: [Int: Data] = [:]
+    private var continuations: [Int: CheckedContinuation<Data?, Never>] = [:]
+    private var hosts: [Int: String] = [:]
+    private let byteLimit: Int
+
+    init(byteLimit: Int) {
+        self.byteLimit = byteLimit
+    }
+
+    func fetch(url: URL, gitlabHost: String, session: URLSession) async -> Data? {
+        await withCheckedContinuation { continuation in
+            var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 10)
+            request.httpShouldHandleCookies = false
+            let task = session.dataTask(with: request)
+            lock.withLock {
+                buffers[task.taskIdentifier] = Data()
+                continuations[task.taskIdentifier] = continuation
+                hosts[task.taskIdentifier] = gitlabHost
+            }
+            task.resume()
+        }
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest,
                     completionHandler: @escaping (URLRequest?) -> Void) {
-        // Avatars are static resources. A redirect can only move the request
-        // to a host outside the allowlist, so stop at the original response.
-        completionHandler(nil)
+        let host = lock.withLock { hosts[task.taskIdentifier] ?? "" }
+        if let destination = request.url,
+           AvatarImageCache.isAllowed(destination, gitlabHost: host) {
+            completionHandler(request)
+        } else {
+            completionHandler(nil)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse,
+              http.statusCode == 200,
+              http.expectedContentLength <= Int64(byteLimit) || http.expectedContentLength < 0 else {
+            completionHandler(.cancel)
+            return
+        }
+        if http.expectedContentLength > 0 {
+            lock.withLock {
+                buffers[dataTask.taskIdentifier]?.reserveCapacity(min(byteLimit, Int(http.expectedContentLength)))
+            }
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        var exceeded = false
+        lock.withLock {
+            let id = dataTask.taskIdentifier
+            guard var current = buffers[id] else { return }
+            if current.count + data.count > byteLimit {
+                buffers[id] = nil
+                exceeded = true
+            } else {
+                current.append(data)
+                buffers[id] = current
+            }
+        }
+        if exceeded {
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let (continuation, payload): (CheckedContinuation<Data?, Never>?, Data?) = lock.withLock {
+            let id = task.taskIdentifier
+            hosts.removeValue(forKey: id)
+            let cont = continuations.removeValue(forKey: id)
+            let data = buffers.removeValue(forKey: id)
+            return (cont, error == nil ? data : nil)
+        }
+        continuation?.resume(returning: payload)
     }
 }
 
 @MainActor
 final class AvatarImageCache {
     static let shared = AvatarImageCache()
-    static let allowedHostSuffixes = ["dingtalk.com", "alicdn.com"]
+    nonisolated static let allowedHostSuffixes = ["dingtalk.com", "alicdn.com"]
     static let maximumBytes = 2 * 1024 * 1024
+    static let failureTTL: TimeInterval = 60
     private let images = NSCache<NSURL, NSImage>()
+    private var failedUntil: [URL: Date] = [:]
     private var requests: [URL: Task<NSImage?, Never>] = [:]
     private let session: URLSession
+    private let loader: BoundedAvatarLoader?
+    private let ownsSession: Bool
 
     init(session: URLSession? = nil) {
         if let session {
             self.session = session
+            self.loader = nil
+            self.ownsSession = false
         } else {
+            let delegate = BoundedAvatarLoader(byteLimit: Self.maximumBytes)
             let configuration = URLSessionConfiguration.default
             configuration.requestCachePolicy = .returnCacheDataElseLoad
-            self.session = URLSession(configuration: configuration,
-                                      delegate: AvatarRedirectGuard(),
-                                      delegateQueue: nil)
+            self.loader = delegate
+            self.session = URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
+            self.ownsSession = true
         }
         images.countLimit = 256
         images.totalCostLimit = 16 * 1024 * 1024
     }
 
-    static func isAllowed(_ url: URL, gitlabHost: String = "") -> Bool {
+    deinit {
+        if ownsSession {
+            session.invalidateAndCancel()
+        }
+    }
+
+    nonisolated static func isAllowed(_ url: URL, gitlabHost: String = "") -> Bool {
         guard url.scheme?.lowercased() == "https",
               let host = url.host?.lowercased(),
               url.user == nil, url.password == nil,
@@ -44,9 +131,6 @@ final class AvatarImageCache {
         if allowedHostSuffixes.contains(where: { host == $0 || host.hasSuffix("." + $0) }) {
             return true
         }
-        // GitLab avatars are either uploaded to the configured GitLab host or
-        // served by Gravatar. Both are only allowed when the engine produced
-        // the URL through that host; the host itself is user-configured.
         let trusted = gitlabHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trusted.isEmpty else { return false }
         return host == trusted || host == "gravatar.com" || host.hasSuffix(".gravatar.com")
@@ -64,39 +148,42 @@ final class AvatarImageCache {
     func image(for url: URL, gitlabHost: String = "") async -> NSImage? {
         guard Self.isAllowed(url, gitlabHost: gitlabHost) else { return nil }
         if let image = images.object(forKey: url as NSURL) { return image }
+        if let expiry = failedUntil[url], expiry > Date() { return nil }
         if let pending = requests[url] { return await pending.value }
         let session = self.session
+        let loader = self.loader
         let byteLimit = Self.maximumBytes
         let pending = Task.detached(priority: .utility) { () -> NSImage? in
-            do {
-                let request = URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 10)
-                let (bytes, response) = try await session.bytes(for: request)
-                guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-                      http.expectedContentLength <= Int64(byteLimit) || http.expectedContentLength < 0 else {
-                    return nil
-                }
-                // Collect in bounded chunks: the previous data(for:) buffered
-                // the whole body before the size check, so one oversized
-                // response could balloon memory on every avatar load.
-                var data = Data()
-                if http.expectedContentLength > 0 {
-                    data.reserveCapacity(min(byteLimit, Int(http.expectedContentLength)))
-                }
-                for try await byte in bytes {
-                    data.append(byte)
-                    if data.count > byteLimit { return nil }
-                }
-                guard let bitmap = Self.thumbnail(from: data) else { return nil }
-                return NSImage(
-                    cgImage: bitmap,
-                    size: NSSize(width: bitmap.width, height: bitmap.height)
-                )
-            } catch { return nil }
+            let data: Data?
+            if let loader {
+                data = await loader.fetch(url: url, gitlabHost: gitlabHost, session: session)
+            } else {
+                // Injected test URLSession path (e.g. URLProtocol mocks).
+                do {
+                    let request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 10)
+                    let (body, response) = try await session.data(for: request)
+                    guard let http = response as? HTTPURLResponse,
+                          http.statusCode == 200,
+                          body.count <= byteLimit else { return nil }
+                    data = body
+                } catch { return nil }
+            }
+            guard let data, !data.isEmpty, let bitmap = Self.thumbnail(from: data) else { return nil }
+            return NSImage(
+                cgImage: bitmap,
+                size: NSSize(width: bitmap.width, height: bitmap.height)
+            )
         }
         requests[url] = pending
         let image = await pending.value
         requests[url] = nil
-        if let image { images.setObject(image, forKey: url as NSURL, cost: 128 * 128 * 4) }
+        if let image {
+            failedUntil.removeValue(forKey: url)
+            images.setObject(image, forKey: url as NSURL, cost: 128 * 128 * 4)
+        } else {
+            if failedUntil.count > 256 { failedUntil.removeAll() }
+            failedUntil[url] = Date().addingTimeInterval(Self.failureTTL)
+        }
         return image
     }
 }

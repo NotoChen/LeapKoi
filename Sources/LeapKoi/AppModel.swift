@@ -36,17 +36,25 @@ final class AppModel: ObservableObject {
         didSet { refreshTaskCaches() }
     }
     let logStore = LogStore()
-    @Published private(set) var visibleTasks: [ApprovalTask] = []
-    @Published private(set) var visibleTaskIDs: Set<String> = []
-    @Published private(set) var visibleTasksByLane: [TaskLane: [ApprovalTask]] = [:]
-    @Published private(set) var completedCount = 0
-    @Published private(set) var stuckCount = 0
-    @Published private(set) var todayCount = 0
-    @Published private(set) var todayPassedCount = 0
-    @Published private(set) var todayStuckCount = 0
+    // Derived caches are updated synchronously whenever tasks/filter/search
+    // mutate, avoiding 8 redundant objectWillChange storms per incoming event.
+    private(set) var visibleTasks: [ApprovalTask] = []
+    private(set) var visibleTaskIDs: Set<String> = []
+    private(set) var visibleTasksByLane: [TaskLane: [ApprovalTask]] = [:]
+    private(set) var menuTasks: [ApprovalTask] = []
+    private(set) var completedCount = 0
+    private(set) var stuckCount = 0
+    private(set) var activeTaskCount = 0
+    private(set) var waitingTaskCount = 0
+    private(set) var todayCount = 0
+    private(set) var todayPassedCount = 0
+    private(set) var todayStuckCount = 0
     @Published var checks: [EnvironmentCheck] = []
     @Published var filter: TaskFilter = .all {
-        didSet { refreshTaskCaches() }
+        didSet {
+            refreshTaskCaches()
+            ensureVisibleSelection()
+        }
     }
     @Published var search = "" {
         didSet { refreshTaskCaches() }
@@ -98,19 +106,27 @@ final class AppModel: ObservableObject {
     private var pendingAfterLaunch: String?
     private var pendingAccountRefresh = false
     private var pendingProfiles = false
+    private var profilesLoaded = false
+    private var loadedConfigInvalid = false
     private var accountRequest: (id: String, signature: String)?
     private var startRequestID: String?
     private var groupRequest: (id: String, kind: String, profile: String)?
     private var operationAccountSignature = ""
     private var accountRefreshTask: Task<Void, Never>?
     private var operationTimeoutTask: Task<Void, Never>?
+    private var groupTimeoutTask: Task<Void, Never>?
+    private var stopTimeoutTask: Task<Void, Never>?
     private var quitTimeoutTask: Task<Void, Never>?
     private var workerRestartTask: Task<Void, Never>?
     private var workerHealthTask: Task<Void, Never>?
+    private var restartAfterStop = false
     private var workerRestartAttempt = 0
     private var workerExitHandled = false
     private var resumeAfterWorkerRestart = false
+    private var resumePausedAfterWorkerRestart = false
     private var stopRequested = false
+    private var lastWakeSignalAt: Date = .distantPast
+    private var notificationObservers: [NSObjectProtocol] = []
     var workerRestartDelays: [TimeInterval] = [1, 2, 5, 10, 30]
     var maxWorkerRestartAttempts = 5
     var workerStableSeconds: TimeInterval = 8
@@ -123,11 +139,14 @@ final class AppModel: ObservableObject {
     ) throws {
         guard !fileManager.fileExists(atPath: current.path),
               fileManager.fileExists(atPath: legacy.path) else { return }
-        try fileManager.createDirectory(
-            at: current.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
+        let folder = current.deletingLastPathComponent()
+        try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
         try fileManager.copyItem(at: legacy, to: current)
+        try? fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: current.path)
+        // Remove the old plaintext copy once safely migrated so stale tokens
+        // do not remain in the legacy directory.
+        try? fileManager.removeItem(at: legacy)
     }
 
     private static func defaultConfiguration() -> (url: URL, migrationError: Error?) {
@@ -162,8 +181,13 @@ final class AppModel: ObservableObject {
             self.configURL = configuration.url
             migrationError = configuration.migrationError
         }
-        do { settings = try AppSettings.load(from: self.configURL) }
-        catch { settings = AppSettings(); configurationIssue = "配置读取失败：\(error.localizedDescription)" }
+        do {
+            settings = try AppSettings.load(from: self.configURL)
+        } catch {
+            settings = AppSettings()
+            loadedConfigInvalid = true
+            configurationIssue = "配置读取失败：\(error.localizedDescription)"
+        }
         if let migrationError, configurationIssue == nil {
             configurationIssue = "旧版配置迁移失败：\(migrationError.localizedDescription)"
         }
@@ -175,23 +199,78 @@ final class AppModel: ObservableObject {
                 let completion = self.quitCompletion
                 self.quitCompletion = nil
                 completion?()
+            } else {
+                self.handleWorkerExit()
             }
-            else { self.handleWorkerExit() }
         }
+        installSystemObservers()
         if isDemo { loadDemo() }
     }
 
-    var isActive: Bool { ["listening", "paused", "locked", "reconnecting"].contains(status) }
+    deinit {
+        for observer in notificationObservers {
+            NotificationCenter.default.removeObserver(observer)
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+    }
+
+    private func installSystemObservers() {
+        let dayObserver = NotificationCenter.default.addObserver(
+            forName: .NSCalendarDayChanged,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.objectWillChange.send()
+                self.refreshTaskCaches()
+            }
+        }
+        let activeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.refreshLoginItemStatus()
+            }
+        }
+        let wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSystemWake()
+            }
+        }
+        notificationObservers = [dayObserver, activeObserver, wakeObserver]
+    }
+
+    var runStatus: EngineRunStatus { EngineRunStatus(rawValue: status) ?? .idle }
+    var isActive: Bool { runStatus.isActive }
     var isBusy: Bool {
         let operationBusy = currentOperation != nil && !(currentOperation == "start" && isActive)
-        return operationBusy || groupOperationID != nil || ["checking", "starting", "stopping"].contains(status) || loadingProfiles || searchingGroups || authStatus == "running"
+        return operationBusy || groupOperationID != nil || runStatus.isTransitional || loadingProfiles || searchingGroups || authStatus == "running"
     }
     var selectedTask: ApprovalTask? { tasks.first { $0.id == selectedTaskId } }
     var connectionNeedsRestart: Bool { isActive && listeningConfiguration?.needsRestart(for: settings) == true }
+    var effectiveRunTitle: String {
+        if !isActive { return statusTitle(status) }
+        if status == "reconnecting" { return "正在重连" }
+        if paused { return "已暂停" }
+        if locked && !settings.processWhileLocked { return "等待解锁" }
+        return "正在监听"
+    }
+    var effectiveStatusCode: String {
+        if !isActive { return status }
+        if status == "reconnecting" { return "reconnecting" }
+        if paused { return "paused" }
+        if locked && !settings.processWhileLocked { return "locked" }
+        return "listening"
+    }
+    var hasConfigLoadError: Bool { loadedConfigInvalid }
 
-    /// Recompute every list and counter derived from the task array once per
-    /// change. Views read these on each layout pass; filtering inside a view
-    /// body made a long history re-scan the whole array many times per frame.
     private func refreshTaskCaches() {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         var visible: [ApprovalTask] = []
@@ -199,6 +278,8 @@ final class AppModel: ObservableObject {
         var lanes: [TaskLane: [ApprovalTask]] = [:]
         var completed = 0
         var stuck = 0
+        var active = 0
+        var waiting = 0
         var today = 0
         var todayPassed = 0
         var todayStuck = 0
@@ -209,6 +290,8 @@ final class AppModel: ObservableObject {
         for task in tasks {
             if ["completed", "partial"].contains(task.status) { completed += 1 }
             if task.needsAttention { stuck += 1 }
+            if task.running { active += 1 }
+            if task.waiting { waiting += 1 }
             if task.receivedAt >= startOfToday && task.receivedAt < startOfTomorrow {
                 today += 1
                 if task.isPassed { todayPassed += 1 }
@@ -230,11 +313,55 @@ final class AppModel: ObservableObject {
         visibleTasks = visible
         visibleTaskIDs = visibleIDs
         visibleTasksByLane = lanes
+        menuTasks = Array(tasks.sorted { left, right in
+            let lRank = Self.menuRank(left)
+            let rRank = Self.menuRank(right)
+            if lRank != rRank { return lRank < rRank }
+            return left.receivedAt > right.receivedAt
+        }.prefix(4))
         completedCount = completed
         stuckCount = stuck
+        activeTaskCount = active
+        waitingTaskCount = waiting
         todayCount = today
         todayPassedCount = todayPassed
         todayStuckCount = todayStuck
+    }
+
+    private static func menuRank(_ task: ApprovalTask) -> Int {
+        if task.needsAttention { return 0 }
+        if task.running { return 1 }
+        if task.waiting { return 2 }
+        if task.isPassed { return 3 }
+        return 4
+    }
+
+    private func ensureVisibleSelection() {
+        if let current = selectedTaskId, visibleTaskIDs.contains(current) { return }
+        selectedTaskId = visibleTasks.first?.id
+    }
+
+    func selectAdjacentTask(offset: Int) {
+        let ordered = orderedVisibleTasks
+        guard !ordered.isEmpty else { return }
+        guard let currentId = selectedTaskId,
+              let index = ordered.firstIndex(where: { $0.id == currentId }) else {
+            selectedTaskId = offset >= 0 ? ordered.first?.id : ordered.last?.id
+            return
+        }
+        let next = min(max(0, index + offset), ordered.count - 1)
+        selectedTaskId = ordered[next].id
+    }
+
+    var orderedVisibleTasks: [ApprovalTask] {
+        let lanes: [TaskLane]
+        switch filter {
+        case .all: lanes = [.stuck, .waiting, .running, .passed, .skipped]
+        case .swimming: lanes = [.waiting, .running]
+        case .stuck: lanes = [.stuck]
+        case .completed: lanes = [.stuck, .passed, .skipped]
+        }
+        return lanes.flatMap { visibleTasksByLane[$0] ?? [] }
     }
 
     func launch() {
@@ -248,6 +375,41 @@ final class AppModel: ObservableObject {
         launchWorker()
     }
 
+    func refreshLoginItemStatus() {
+        guard !isDemo, !updatingLoginItem else { return }
+        loginItemStatus = loginItem.status
+    }
+
+    func handleSystemWake() {
+        guard !isDemo, !quitting, engineAvailable, isActive else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastWakeSignalAt) >= 2 else { return }
+        lastWakeSignalAt = now
+        _ = client.send("system_wake")
+    }
+
+    func reloadConfiguration() {
+        do {
+            let reloaded = try AppSettings.load(from: configURL)
+            loadedConfigInvalid = false
+            configurationIssue = nil
+            settings = reloaded
+            if !isDemo, engineAvailable {
+                _ = client.send("configure", settings: settings)
+                runPendingOperations()
+            }
+        } catch {
+            loadedConfigInvalid = true
+            configurationIssue = "配置读取失败：\(error.localizedDescription)"
+        }
+    }
+
+    func resetBrokenConfiguration() {
+        loadedConfigInvalid = false
+        configurationIssue = nil
+        settings = AppSettings()
+    }
+
     func installMainWindowOpener(_ action: @escaping () -> Void) {
         openMainWindow = action
         guard !windowStartupApplied else { return }
@@ -257,8 +419,6 @@ final class AppModel: ObservableObject {
 
     private func launchWorker(restart: Bool = false) {
         if client.isRunning {
-            // A timed-out worker may still be exiting. Terminate it and use
-            // the normal backoff instead of silently abandoning the restart.
             if restart {
                 client.terminate()
                 scheduleWorkerRestart()
@@ -298,9 +458,15 @@ final class AppModel: ObservableObject {
             failCurrentOperation("执行引擎未运行，无法发送 \(command)")
             return
         }
-        let timeout: TimeInterval = command == "start"
-            ? startupTimeoutOverride ?? max(60, TimeInterval(settings.commandTimeoutSeconds) + 15)
-            : max(15, TimeInterval(settings.commandTimeoutSeconds) + 15)
+        let timeout: TimeInterval
+        if command == "start" {
+            timeout = startupTimeoutOverride ?? max(60, TimeInterval(settings.commandTimeoutSeconds) + 15)
+        } else if command == "login" {
+            // Interactive OAuth/QR login needs room for user browser confirmation.
+            timeout = max(180, TimeInterval(settings.commandTimeoutSeconds) + 60)
+        } else {
+            timeout = max(15, TimeInterval(settings.commandTimeoutSeconds) + 15)
+        }
         beginOperationTimeout(command, seconds: timeout)
     }
 
@@ -311,10 +477,15 @@ final class AppModel: ObservableObject {
                 try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             } catch { return }
             guard let self, self.currentOperation == command else { return }
+            if command == "login" {
+                _ = self.client.send("cancel_auth")
+            }
             self.failCurrentOperation("执行引擎操作超时：\(command)")
-            if command == "launch" || command == "start" {
+            if command == "launch" || command == "start" || command == "stop" {
                 self.client.terminate()
-                self.scheduleWorkerRestart()
+                if command != "stop" {
+                    self.scheduleWorkerRestart()
+                }
             }
         }
     }
@@ -327,11 +498,17 @@ final class AppModel: ObservableObject {
         if command == "start" {
             startRequestID = nil
             listeningConfiguration = nil
+            paused = false
             status = connected ? "listening" : "error"
+        } else if command == "stop" {
+            paused = false
+            connected = false
+            status = "stopped"
         } else if command == "accounts" {
             accountRequest = nil
             failPendingAccounts(message)
         } else if command == "groups" {
+            groupTimeoutTask?.cancel(); groupTimeoutTask = nil
             groupOperationID = nil
             searchingGroups = false
         } else if command == "profiles" {
@@ -342,8 +519,8 @@ final class AppModel: ObservableObject {
     }
 
     @discardableResult
-    private func sendControl(_ command: String) -> Bool {
-        guard client.send(command) else {
+    private func sendControl(_ command: String, values: [String: Any] = [:]) -> Bool {
+        guard client.send(command, values: values) else {
             connected = false
             status = "error"
             errorMessage = "执行引擎未运行，无法执行 \(command)"
@@ -359,6 +536,7 @@ final class AppModel: ObservableObject {
             let message = "执行引擎多次启动失败，请检查运行组件后手动刷新"
             engineAvailable = false
             status = "error"
+            paused = false
             errorMessage = message
             failPendingAccounts(message)
             return
@@ -387,6 +565,8 @@ final class AppModel: ObservableObject {
             }
             guard let self, !Task.isCancelled, self.engineAvailable,
                   self.client.isRunning, !self.quitting else { return }
+            // Never reset the restart backoff while startup itself is still wedged.
+            if self.currentOperation == "start" && !self.isActive { return }
             self.workerRestartAttempt = 0
             self.workerHealthTask = nil
         }
@@ -398,15 +578,20 @@ final class AppModel: ObservableObject {
         workerExitHandled = true
         workerHealthTask?.cancel(); workerHealthTask = nil
         accountRefreshTask?.cancel(); accountRefreshTask = nil
+        groupTimeoutTask?.cancel(); groupTimeoutTask = nil
+        stopTimeoutTask?.cancel(); stopTimeoutTask = nil
         let pendingIntent = pendingAfterLaunch
+        let wasPausedWhileActive = paused && isActive
         let shouldResume = !stopRequested && (
             resumeAfterWorkerRestart || isActive || status == "starting" ||
             ["start", "auto_start"].contains(pendingIntent ?? "")
         )
         let intentionalStop = stopRequested && !shouldResume
         resumeAfterWorkerRestart = shouldResume
+        resumePausedAfterWorkerRestart = shouldResume && (wasPausedWhileActive || resumePausedAfterWorkerRestart)
         engineAvailable = false
         connected = false
+        if !shouldResume { paused = false }
         operationTimeoutTask?.cancel(); operationTimeoutTask = nil
         currentOperation = nil
         accountRequest = nil
@@ -480,6 +665,7 @@ final class AppModel: ObservableObject {
         } else if let command = pendingAfterLaunch {
             pendingAfterLaunch = nil
             if command == "check" { checkEnvironment() }
+            else if command.hasPrefix("login:") { login(String(command.dropFirst("login:".count))) }
             else if command == "start" || settings.startOnLaunch { start() }
             else { runPendingOperations() }
         }
@@ -504,6 +690,10 @@ final class AppModel: ObservableObject {
 
     private func saveSettings(previous: AppSettings) {
         guard settings != previous else { return }
+        if loadedConfigInvalid {
+            configurationIssue = "原配置文件损坏，请先「重新读取」或「重置为默认配置」后再修改"
+            return
+        }
         if let issue = settings.validationIssue {
             configurationIssue = issue
             if !isDemo, !isActive, settings.accountSignature != previous.accountSignature {
@@ -518,6 +708,9 @@ final class AppModel: ObservableObject {
             try settings.save(to: configURL)
             configurationIssue = nil
             savedAt = Date()
+            if settings.activityLimit < previous.activityLimit {
+                trimActivity()
+            }
             if !isDemo, engineAvailable, !client.send("update_settings", settings: settings) {
                 errorMessage = "执行引擎未运行，设置已保存但会在重连后同步"
             }
@@ -532,9 +725,6 @@ final class AppModel: ObservableObject {
         } catch { configurationIssue = "配置保存失败：\(error.localizedDescription)" }
     }
 
-    /// Flush text fields before an action reads the settings snapshot. The
-    /// debounce is useful while typing, but an explicit action must not lose
-    /// the last few characters.
     func commitPendingSettings() {
         PendingTextEdits.shared.commitAll()
     }
@@ -545,8 +735,10 @@ final class AppModel: ObservableObject {
 
     func start() {
         commitPendingSettings()
-        guard settings.validationIssue == nil, !isBusy, !isActive else { return }
+        guard settings.validationIssue == nil, configurationIssue == nil, !isBusy, !isActive else { return }
         errorMessage = nil
+        let preservePaused = resumePausedAfterWorkerRestart
+        resumePausedAfterWorkerRestart = false
         resumeAfterWorkerRestart = true
         stopRequested = false
         workerHealthTask?.cancel(); workerHealthTask = nil
@@ -559,20 +751,39 @@ final class AppModel: ObservableObject {
         }
         if !engineAvailable || !client.isRunning {
             pendingAfterLaunch = "start"
+            resumePausedAfterWorkerRestart = preservePaused
             launchWorker()
             return
         }
+        paused = preservePaused
         status = "starting"
         requestNotifications()
         let id = UUID().uuidString
         startRequestID = id
         listeningConfiguration = ListeningConfiguration(settings: settings)
-        sendOperation("start", values: ["request_id": id])
+        var values: [String: Any] = ["request_id": id]
+        if preservePaused { values["start_paused"] = true }
+        sendOperation("start", values: values)
+    }
+
+    func restartListening() {
+        commitPendingSettings()
+        guard settings.validationIssue == nil, configurationIssue == nil else { return }
+        if !isActive {
+            start()
+            return
+        }
+        restartAfterStop = true
+        stop()
     }
 
     func checkEnvironment() {
         commitPendingSettings()
-        guard !isBusy, !isActive else { return }
+        guard settings.validationIssue == nil, configurationIssue == nil, !isActive else { return }
+        if isBusy {
+            pendingAfterLaunch = "check"
+            return
+        }
         errorMessage = nil
         checks = []
         if isDemo {
@@ -589,6 +800,7 @@ final class AppModel: ObservableObject {
     }
 
     func togglePause() {
+        guard isActive else { return }
         if isDemo {
             paused.toggle(); status = paused ? "paused" : locked && !settings.processWhileLocked ? "locked" : "listening"
             if !paused { runDemoQueue() }
@@ -603,9 +815,14 @@ final class AppModel: ObservableObject {
                 tasks[i].summary = "监听已停止"
             }
             status = "stopped"; connected = false; paused = false; activeCount = 0; queueCount = 0
+            if restartAfterStop {
+                restartAfterStop = false
+                start()
+            }
             return
         }
         resumeAfterWorkerRestart = false
+        resumePausedAfterWorkerRestart = false
         stopRequested = true
         workerRestartTask?.cancel(); workerRestartTask = nil
         workerHealthTask?.cancel(); workerHealthTask = nil
@@ -621,10 +838,30 @@ final class AppModel: ObservableObject {
         guard client.isRunning else {
             status = "stopped"; connected = false; paused = false
             activeCount = 0; queueCount = 0; errorMessage = nil
+            if restartAfterStop {
+                restartAfterStop = false
+                start()
+            }
             return
         }
         status = "stopping"
-        sendControl("stop")
+        stopTimeoutTask?.cancel()
+        if sendControl("stop") {
+            stopTimeoutTask = Task { [weak self] in
+                do { try await Task.sleep(nanoseconds: 12_000_000_000) }
+                catch { return }
+                guard let self, self.status == "stopping" else { return }
+                self.stopTimeoutTask = nil
+                self.paused = false
+                self.connected = false
+                self.status = "stopped"
+                self.currentOperation = nil
+                self.startRequestID = nil
+                self.listeningConfiguration = nil
+                self.errorMessage = "停止监听超时，已强制重置状态"
+                self.client.terminate()
+            }
+        }
     }
 
     func clearQueue() {
@@ -637,11 +874,52 @@ final class AppModel: ObservableObject {
     func clearFinished() {
         tasks.removeAll { !$0.waiting && !$0.running }
         if !tasks.contains(where: { $0.id == selectedTaskId }) { selectedTaskId = tasks.first?.id }
+        if !isDemo, engineAvailable {
+            _ = client.send("clear_history")
+        }
+    }
+
+    func retryTask(_ taskId: String, mrKey: String = "") {
+        guard isActive else {
+            errorMessage = "请先开始监听，再重试审批任务"
+            return
+        }
+        if isDemo {
+            guard let index = tasks.firstIndex(where: { $0.id == taskId }) else { return }
+            tasks[index].status = "queued"
+            tasks[index].error = ""
+            tasks[index].summary = "已加入手动重试队列"
+            for i in tasks[index].mrs.indices where mrKey.isEmpty || tasks[index].mrs[i].key == mrKey {
+                if tasks[index].mrs[i].status != "completed" {
+                    tasks[index].mrs[i].status = "waiting"
+                    tasks[index].mrs[i].error = ""
+                }
+            }
+            runDemoQueue()
+            return
+        }
+        var values: [String: Any] = ["task_id": taskId]
+        if !mrKey.isEmpty { values["mr_key"] = mrKey }
+        _ = sendControl("retry_task", values: values)
+    }
+
+    func resendReceived(_ taskId: String) {
+        guard isActive else {
+            errorMessage = "请先开始监听，再补发收到回执"
+            return
+        }
+        if isDemo {
+            if let index = tasks.firstIndex(where: { $0.id == taskId }) {
+                tasks[index].received = true
+            }
+            return
+        }
+        _ = sendControl("resend_received", values: ["task_id": taskId])
     }
 
     func beginGroupSearch(kind: String, query: String? = nil) {
         commitPendingSettings()
-        guard !isBusy, !quitting else { return }
+        guard settings.validationIssue == nil, configurationIssue == nil, !isBusy, !quitting else { return }
         errorMessage = nil
         groupSearchKind = kind
         let query = query ?? (kind == "approval" ? settings.approvalGroup : settings.senderGroup)
@@ -662,8 +940,29 @@ final class AppModel: ObservableObject {
                 searchingGroups = false
                 showGroupPicker = false
                 errorMessage = "执行引擎未运行，无法查找群聊"
+                return
+            }
+            let timeout = max(20, TimeInterval(settings.commandTimeoutSeconds) + 15)
+            groupTimeoutTask?.cancel()
+            groupTimeoutTask = Task { [weak self] in
+                do { try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000)) }
+                catch { return }
+                guard let self, self.groupOperationID == id else { return }
+                self.groupOperationID = nil
+                self.searchingGroups = false
+                self.errorMessage = "查找群聊超时，请检查钉钉连接后重试"
+                self.runPendingOperations()
             }
         }
+    }
+
+    func cancelGroupSearch() {
+        groupTimeoutTask?.cancel(); groupTimeoutTask = nil
+        groupOperationID = nil
+        groupRequest = nil
+        searchingGroups = false
+        showGroupPicker = false
+        runPendingOperations()
     }
 
     func selectGroup(_ option: GroupOption) {
@@ -675,6 +974,7 @@ final class AppModel: ObservableObject {
         if groupSearchKind == "approval" { next.approvalGroup = option.title; next.approvalGroupId = option.id }
         else { next.senderGroup = option.title; next.senderGroupId = option.id }
         settings = next
+        groupTimeoutTask?.cancel(); groupTimeoutTask = nil
         showGroupPicker = false
     }
 
@@ -699,8 +999,9 @@ final class AppModel: ObservableObject {
         return event["request_id"] as? String == request.id
     }
 
-    func loadProfiles() {
+    func loadProfiles(force: Bool = false) {
         if isDemo { profileOptions = [ProfileOption(id: "demo", name: "演示账号", organization: "工作空间")]; return }
+        if !force && profilesLoaded && !profileOptions.isEmpty { return }
         commitPendingSettings()
         guard !isActive, !loadingProfiles else { return }
         pendingProfiles = true
@@ -725,6 +1026,7 @@ final class AppModel: ObservableObject {
     }
 
     func restoreBehaviorDefaults() {
+        commitPendingSettings()
         var defaults = AppSettings()
         defaults.profile = settings.profile
         defaults.approvalGroup = settings.approvalGroup; defaults.approvalGroupId = settings.approvalGroupId
@@ -738,10 +1040,33 @@ final class AppModel: ObservableObject {
 
     func login(_ service: String) {
         commitPendingSettings()
-        guard !isBusy, !isActive else { return }
+        guard settings.validationIssue == nil, configurationIssue == nil, !isBusy, !isActive else { return }
         authService = service; authText = ""; authStatus = "running"; showAuth = true
         if isDemo { authText = "演示模式不发起真实授权。"; authStatus = "completed"; return }
+        if !engineAvailable || !client.isRunning {
+            pendingAfterLaunch = "login:\(service)"
+            launchWorker()
+            return
+        }
         sendOperation("login", values: ["service": service])
+    }
+
+    func cancelAuth() {
+        if !isDemo && client.isRunning {
+            _ = client.send("cancel_auth")
+        }
+        if currentOperation == "login" {
+            operationTimeoutTask?.cancel(); operationTimeoutTask = nil
+            currentOperation = nil
+        }
+        authStatus = "cancelled"
+        showAuth = false
+        runPendingOperations()
+    }
+
+    func sendAuthInput(_ text: String) {
+        guard !isDemo, client.isRunning else { return }
+        _ = client.send("auth_input", values: ["text": text])
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
@@ -774,7 +1099,10 @@ final class AppModel: ObservableObject {
     }
 
     func requestQuit(_ completion: @escaping () -> Void) {
+        commitPendingSettings()
         quitting = true
+        groupTimeoutTask?.cancel(); groupTimeoutTask = nil
+        stopTimeoutTask?.cancel(); stopTimeoutTask = nil
         groupRequest = nil
         groupOperationID = nil
         quitCompletion = completion
@@ -784,12 +1112,11 @@ final class AppModel: ObservableObject {
         workerRestartTask?.cancel(); workerRestartTask = nil
         workerHealthTask?.cancel(); workerHealthTask = nil
         resumeAfterWorkerRestart = false
+        resumePausedAfterWorkerRestart = false
         pendingAfterLaunch = nil; pendingAccountRefresh = false; pendingProfiles = false
         quitTimeoutTask?.cancel(); quitTimeoutTask = nil
         guard client.isRunning else { completion(); return }
         status = "stopping"
-        // Never let a wedged Python process keep the app in the Dock with no
-        // windows. Escalate to SIGTERM, then SIGKILL, and finish quitting.
         quitTimeoutTask = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: 6_000_000_000) } catch { return }
             guard let self, self.quitting else { return }
@@ -831,6 +1158,14 @@ final class AppModel: ObservableObject {
                 return
             }
             runPendingOperations()
+        case "history":
+            guard let rawTasks = event["tasks"] as? [[String: Any]], !rawTasks.isEmpty else { return }
+            let existingIDs = Set(tasks.map(\.id))
+            let imported = rawTasks.map(ApprovalTask.init).filter { !existingIDs.contains($0.id) }
+            guard !imported.isEmpty else { return }
+            tasks = (tasks + imported).sorted { $0.receivedAt > $1.receivedAt }
+            if selectedTaskId == nil { selectedTaskId = tasks.first?.id }
+            trimActivity()
         case "command_ack":
             guard let command = event["command"] as? String, currentOperation == command else { return }
             currentOperation = nil
@@ -839,10 +1174,11 @@ final class AppModel: ObservableObject {
         case "operation_finished":
             let command = event["command"] as? String ?? ""
             if command == "start", let requested = event["request_id"] as? String {
-                guard let current = startRequestID, requested == current else { return }
+                if let current = startRequestID, requested != current { return }
             }
             if command == "groups" {
                 guard acceptsGroupEvent(event) else { return }
+                groupTimeoutTask?.cancel(); groupTimeoutTask = nil
                 groupOperationID = nil
             }
             if command == "accounts" {
@@ -860,6 +1196,11 @@ final class AppModel: ObservableObject {
                 startRequestID = nil
                 listeningConfiguration = nil
                 resumeAfterWorkerRestart = false
+                if restartAfterStop {
+                    restartAfterStop = false
+                    start()
+                    return
+                }
             }
             if command == "profiles" { loadingProfiles = false }
             if command == "groups" { searchingGroups = false }
@@ -872,14 +1213,19 @@ final class AppModel: ObservableObject {
             if let value = event["queue_count"] as? Int { queueCount = value }
             if let value = event["active_count"] as? Int { activeCount = value }
             if let value = event["error"] as? String, !value.isEmpty { errorMessage = value }
-            if currentOperation == "start",
-               ["listening", "paused", "locked", "reconnecting"].contains(status) {
+            if currentOperation == "start", isActive {
                 operationTimeoutTask?.cancel(); operationTimeoutTask = nil
             }
-            if status == "stopped" {
+            if status == "stopped" || status == "error" {
+                stopTimeoutTask?.cancel(); stopTimeoutTask = nil
+                paused = false
                 resumeAfterWorkerRestart = false
-            } else if status == "error" {
-                resumeAfterWorkerRestart = false
+                if restartAfterStop && status == "stopped" && !isBusy {
+                    restartAfterStop = false
+                    start()
+                    return
+                }
+                if !isBusy { runPendingOperations() }
             }
         case "task":
             guard let data = event["task"] as? [String: Any] else { return }
@@ -923,6 +1269,7 @@ final class AppModel: ObservableObject {
             listeningConfiguration = configuration
         case "groups":
             guard acceptsGroupEvent(event) else { return }
+            groupTimeoutTask?.cancel(); groupTimeoutTask = nil
             guard groupContextIsCurrent else {
                 groupOptions = []
                 searchingGroups = false
@@ -935,13 +1282,17 @@ final class AppModel: ObservableObject {
             profileOptions = (event["profiles"] as? [[String: Any]] ?? []).map {
                 ProfileOption(id: $0["id"] as? String ?? "", name: $0["name"] as? String ?? "", organization: $0["organization"] as? String ?? "")
             }
+            profilesLoaded = true
             loadingProfiles = false
         case "auth":
             authStatus = event["status"] as? String ?? ""
             if let message = event["message"] as? String { authText += "\n" + message }
             if authStatus == "completed" {
                 pendingAccountRefresh = true
-                if event["service"] as? String == "dingtalk" { pendingProfiles = true }
+                if event["service"] as? String == "dingtalk" {
+                    profilesLoaded = false
+                    pendingProfiles = true
+                }
             }
         case "auth_output": authText += event["text"] as? String ?? ""
         case "notification":
@@ -949,6 +1300,7 @@ final class AppModel: ObservableObject {
         case "error":
             if event["command"] as? String == "groups" {
                 guard acceptsGroupEvent(event) else { return }
+                groupTimeoutTask?.cancel(); groupTimeoutTask = nil
                 groupOptions = []
                 searchingGroups = false
                 errorMessage = groupContextIsCurrent ? event["message"] as? String : "钉钉账号已变化，请重新查找群聊"
@@ -963,20 +1315,23 @@ final class AppModel: ObservableObject {
             failPendingAccounts(errorMessage ?? "账号读取未完成，请重试")
             searchingGroups = false
             loadingProfiles = false
-            // Only commands that own the connection state may overwrite it.
-            // A failed account preflight used to flip an idle app to "error"
-            // even though the engine was healthy.
             if failedCommand == "start" || failedCommand == "check" || failedCommand == "launch" {
                 status = "error"
-            } else if !isActive, ["checking", "starting", "stopping"].contains(status) {
+                paused = false
+            } else if !isActive, runStatus.isTransitional {
                 status = "idle"
+                paused = false
             }
             if authStatus == "running" { authStatus = "failed" }
-            if event["command"] as? String == currentOperation {
+            if failedCommand == currentOperation {
                 operationTimeoutTask?.cancel(); operationTimeoutTask = nil
             }
-            if event["operation_rejected"] as? Bool == true, event["command"] as? String == currentOperation {
+            if event["operation_rejected"] as? Bool == true, failedCommand == currentOperation {
                 currentOperation = nil
+                if failedCommand == "start" {
+                    startRequestID = nil
+                    listeningConfiguration = nil
+                }
                 accountRequest = nil
                 pendingAfterLaunch = nil
             }
@@ -996,7 +1351,9 @@ final class AppModel: ObservableObject {
         let budget = max(0, limit - protectedIDs.count)
         var keep = protectedIDs
         if budget > 0 {
-            for task in tasks.reversed() where !protectedIDs.contains(task.id) {
+            // `tasks` is stored newest-first (inserted at index 0), so walk
+            // forward to keep the most recent entries and evict the oldest.
+            for task in tasks where !protectedIDs.contains(task.id) {
                 keep.insert(task.id)
                 if keep.count >= limit { break }
             }

@@ -10,9 +10,6 @@ enum SettingsPane: String, CaseIterable, Identifiable {
     var number: String {
         switch self { case .source: "01"; case .gate: "02"; case .receipt: "03"; case .watch: "04" }
     }
-    var icon: String {
-        switch self { case .source: "link"; case .gate: "slider.horizontal.3"; case .receipt: "checkmark.circle"; case .watch: "gearshape" }
-    }
     var subtitle: String {
         switch self {
         case .source: "连接钉钉与 GitLab，决定从哪些群接收请求。"
@@ -42,10 +39,23 @@ struct SettingsView: View {
                         heading
                         if model.isDemo { alert("演示设置，与正式配置独立", icon: "play.rectangle", tone: Koi.ink3) }
                         if model.connectionNeedsRestart {
-                            alert("账号或消息来源已修改，重新开始监听后生效。", icon: "arrow.clockwise", tone: Koi.ochre)
+                            HStack(spacing: 10) {
+                                alert("账号或消息来源已修改，重新开始监听后生效。", icon: "arrow.clockwise", tone: Koi.ochre)
+                                Button("立即重启监听") { model.restartListening() }
+                                    .koiButton(prominent: true, compact: true)
+                                    .disabled(model.isBusy)
+                            }
                         }
                         if let issue = model.configurationIssue {
-                            alert(issue, icon: "exclamationmark.triangle", tone: Koi.cinnabar)
+                            HStack(spacing: 10) {
+                                alert(issue, icon: "exclamationmark.triangle", tone: Koi.cinnabar)
+                                if model.hasConfigLoadError {
+                                    Button("重新读取") { model.reloadConfiguration() }
+                                        .koiButton(compact: true)
+                                    Button("重置为默认") { model.resetBrokenConfiguration() }
+                                        .koiButton(compact: true)
+                                }
+                            }
                         }
                         if let error = model.errorMessage {
                             alert(error, icon: "exclamationmark.triangle", tone: Koi.cinnabar)
@@ -66,10 +76,10 @@ struct SettingsView: View {
                 KoiHairline()
                 footer
             }
-            .background(KoiPaperTone(color: Koi.surface))
+            .background(Koi.surface)
         }
         .background(GlassWindowBackground())
-        .frame(width: 900, height: 780)
+        .frame(minWidth: 760, minHeight: 560)
         .sheet(isPresented: $model.showGroupPicker) { GroupPickerSheet().environmentObject(model) }
         .sheet(isPresented: $model.showAuth) { AuthSheet().environmentObject(model) }
     }
@@ -136,7 +146,7 @@ struct SettingsView: View {
             .padding(.bottom, 20)
         }
         .frame(width: 190)
-        .background(KoiPaperTone(color: Koi.paper2))
+        .background(Koi.paper2)
     }
 
     private var heading: some View {
@@ -180,7 +190,7 @@ struct SettingsView: View {
         }
         .padding(.horizontal, 24)
         .frame(height: 38)
-        .background(KoiPaperTone(color: Koi.paper2))
+        .background(Koi.paper2)
     }
 
     @ViewBuilder var paneContent: some View {
@@ -226,13 +236,14 @@ struct SettingsView: View {
                         selection: Binding(get: { model.settings.profile }, set: model.selectProfile),
                         width: 240
                     )
-                    Button { model.loadProfiles() } label: { Image(systemName: "arrow.clockwise") }
+                    Button { model.loadProfiles(force: true) } label: { Image(systemName: "arrow.clockwise") }
                         .koiIconButton(size: 24)
+                        .accessibilityLabel("刷新已登录账号")
                         .help("刷新已登录账号")
                         .disabled(model.isActive || model.isBusy || model.loadingProfiles)
                 }
             }
-            .onAppear { model.loadProfiles() }
+            .onAppear { model.loadProfiles(force: false) }
 
             SettingsSection("GitLab") {
                 SettingsRow("服务地址", detail: "填写主机名") {
@@ -272,7 +283,7 @@ struct SettingsView: View {
                 SettingsSection("连接检查") {
                     VStack(spacing: 0) {
                         ForEach(model.checks) { check in
-                            SettingsCheckRow(check: check)
+                            EnvironmentCheckRow(check: check)
                             if check.id != model.checks.last?.id { KoiHairline() }
                         }
                     }
@@ -647,7 +658,11 @@ struct SettingsView: View {
                     let panel = NSOpenPanel()
                     panel.canChooseDirectories = false
                     panel.allowsMultipleSelection = false
-                    if panel.runModal() == .OK, let url = panel.url { value.wrappedValue = url.path }
+                    panel.begin { response in
+                        if response == .OK, let url = panel.url {
+                            value.wrappedValue = url.path
+                        }
+                    }
                 }
                 .koiButton(compact: true)
             }
@@ -773,6 +788,7 @@ struct NumberControl: View {
                     .strokeBorder(Koi.line, lineWidth: 0.7))
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(icon == "minus" ? "减少" : "增加")
         .disabled(!enabled)
     }
 }
@@ -838,20 +854,6 @@ struct DelayEditor: View {
     }
 }
 
-private struct SettingsCheckRow: View {
-    let check: EnvironmentCheck
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Circle().fill(statusColor(check.status)).frame(width: 5, height: 5)
-            Text(check.title).font(Koi.sans(9.5, weight: .medium)).foregroundStyle(Koi.ink2)
-            Spacer(minLength: 4)
-            Text(check.detail).font(Koi.mono(8)).foregroundStyle(Koi.ink3).lineLimit(2)
-        }
-        .padding(.vertical, 8)
-    }
-}
-
 // MARK: - Sheets
 
 struct GroupPickerSheet: View {
@@ -863,19 +865,22 @@ struct GroupPickerSheet: View {
             HStack(alignment: .firstTextBaseline) {
                 Text("选择群聊").font(Koi.display(20, weight: .semibold))
                 Spacer()
-                Button("取消") { dismiss() }
+                Button("取消") {
+                    model.cancelGroupSearch()
+                    dismiss()
+                }
                     .koiButton(compact: true)
                     .keyboardShortcut(.cancelAction)
             }
             Text("使用当前钉钉账号搜索到的群聊。重名时请选择对应的群。")
-                .font(Koi.sans(10)).foregroundStyle(Koi.ink3)
+                .font(Koi.sans(10.5)).foregroundStyle(Koi.ink3)
             if model.searchingGroups {
                 ProgressView("正在查找群聊")
-                    .font(Koi.sans(10))
+                    .font(Koi.sans(10.5))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if model.groupOptions.isEmpty {
                 Text(model.errorMessage ?? "没有找到匹配的群聊，请调整名称后再试。")
-                    .font(Koi.sans(10)).foregroundStyle(Koi.ink3)
+                    .font(Koi.sans(10.5)).foregroundStyle(Koi.ink3)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
@@ -887,9 +892,9 @@ struct GroupPickerSheet: View {
                                         .foregroundStyle(Koi.mintStrong)
                                         .frame(width: 26)
                                     VStack(alignment: .leading, spacing: 3) {
-                                        Text(item.title).font(Koi.sans(11, weight: .medium))
+                                        Text(item.title).font(Koi.sans(11.5, weight: .medium))
                                         Text("\(item.count) 位成员 · \(item.id.suffix(12))")
-                                            .font(Koi.mono(8)).foregroundStyle(Koi.ink3)
+                                            .font(Koi.mono(9)).foregroundStyle(Koi.ink3)
                                     }
                                     Spacer()
                                     Image(systemName: "chevron.right")
@@ -910,6 +915,11 @@ struct GroupPickerSheet: View {
         .padding(24)
         .frame(width: 520, height: 400)
         .background(KoiBackground())
+        .onDisappear {
+            if model.searchingGroups {
+                model.cancelGroupSearch()
+            }
+        }
     }
 }
 
@@ -930,10 +940,10 @@ struct AuthSheet: View {
                  : model.authStatus == "completed"
                  ? "授权流程已结束，可以检查连接。"
                  : "授权未完成。可以查看返回信息，或直接在设置中填写 GitLab Token。")
-                .font(Koi.sans(10)).foregroundStyle(Koi.ink3)
+                .font(Koi.sans(10.5)).foregroundStyle(Koi.ink3)
             ScrollView {
-                Text(model.authText.isEmpty ? "正在打开授权流程…" : model.authText)
-                    .font(Koi.mono(9))
+                Text(model.authText.isEmpty ? (model.errorMessage ?? "正在打开授权流程…") : model.authText)
+                    .font(Koi.mono(9.5))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(12)
@@ -951,8 +961,7 @@ struct AuthSheet: View {
             HStack(spacing: 8) {
                 if model.authStatus == "running" {
                     Button("取消授权") {
-                        model.client.send("cancel_auth")
-                        model.showAuth = false
+                        model.cancelAuth()
                     }
                     .koiButton(compact: true)
                 }
@@ -972,7 +981,7 @@ struct AuthSheet: View {
     }
 
     private func sendInput() {
-        model.client.send("auth_input", values: ["text": input + "\r"])
+        model.sendAuthInput(input + "\r")
         input = ""
     }
 }

@@ -36,11 +36,12 @@
 - **让审批先跑**：审批队列即时唤醒，已读回执和提交数等展示信息不再挡在审批、合并写入前；审批直接调用 GitLab API，引用内容优先使用事件内嵌数据，减少重复状态查询。
 - **真实头像**：优先复用来源群成员头像，缺失时通过 DWS 人员检索补齐；钉钉仍未设置头像时，从钉钉 userId（花名拼音.姓名缩写）解析 GitLab 用户名并复用其头像，解析不到时再按姓名/用户名精确匹配。按钉钉身份精确匹配，异步加载和缓存，支持 JPEG、PNG 原图及完整图片地址。
 - **监听期间可改群聊**：查找、选择和保存群聊独立于监听。同群重选、只查找后取消不会误报需要重新监听；实际切换会提示下次监听生效。
-- **执行引擎可恢复**：运行进程意外退出时会按退避间隔自动重启并重新同步配置，超过重试上限后明确提示；停止监听不会触发重启。
+- **就地重试与补发回执**：失败、部分完成或被中断的请求支持一键重试未完成的 MR，也支持手动补发原消息的「收到」表态，并可直接清空待处理队列、复制报错或展开查看完整消息。
+- **执行引擎可恢复与休眠自愈**：运行进程意外退出时会按退避间隔自动重启（并保持崩溃前的暂停状态，不会静默恢复自动合并）；macOS 休眠唤醒时自动刷新连接池、DNS 缓存与钉钉订阅。
 - **完整处理策略**：锁屏、手动暂停、新消息排队或丢弃、队列溢出、并发数、超时、重试与回执条件均可配置。
-- **原生桌面体验**：独立设置窗口、原生左上角关闭按钮、深浅色、登录启动、通知定位请求与统一应用图标。
+- **原生桌面体验**：可缩放独立设置窗口、原生左上角关闭按钮、深浅色、登录启动、通知定位请求、`⌘F` 搜索与方向键切换。
 
-应用图标以米白宣纸为底，用水墨锦鲤、朱砂日点和薄荷鱼鳍表达「鲤鱼跃龙门」的放行与跃迁。菜单栏和窗口顶栏使用从原图提取的单色锦鲤模板；朱砂点随监听、暂停和异常状态变化。[浅色图标](docs/previews/icon-family-light.png) · [深色图标](docs/previews/icon-family-dark.png)。
+应用图标以米白宣纸为底，用水墨锦鲤、朱砂日点和薄荷鱼鳍表达「鲤鱼跃龙门」的放行与跃迁。菜单栏和窗口顶栏使用从原图提取的单色锦鲤模板，右上角状态标记随监听、暂停和异常（含失败任务）状态切换。[浅色图标](docs/previews/icon-family-light.png) · [深色图标](docs/previews/icon-family-dark.png)。
 
 ## 默认行为
 
@@ -65,9 +66,9 @@
 ~/Library/Application Support/LeapKoi/settings.json
 ```
 
-应用不使用钥匙串。DWS/glab 继续管理已有登录状态，应用中填写的 Token 默认遮蔽显示，实际内容仍保存在配置文件中。任务历史、队列和运行详情保存在内存；退出后清空，监听停止或引擎重启后不会恢复队列，也不会补做未处理消息。
+应用自身的配置直接保存在 `0600` 权限的 `settings.json` 中（不使用钥匙串）；通过应用发起的 `glab` 浏览器登录会由 `glab` 写入系统钥匙串。应用中填写的 Token 默认遮蔽显示。最近的任务记录与防重键持久化保存在同目录的 `history.sqlite`（`0600` 权限）中，重启后保留历史记录且不重复合并已处理消息；运行详情日志仍只保存在内存，退出后清空。
 
-DWS 的配套运行库会展开到应用支持目录下按版本区分的 Components 中，应用包保持不变。安装包内的 `Contents/Resources/components.json` 记录 Python、DWS 和 glab 版本及来源校验值，第三方组件许可位于同目录下的 `Licenses`。
+DWS 的配套运行库会展开到应用支持目录下按版本区分的 Components 中，应用包保持不变。安装包内的 `Contents/Resources/components.json` 记录内置 Python、DWS 和 glab 的版本及可执行文件校验值，第三方组件许可位于同目录下的 `Licenses`。
 
 ## 从源码构建
 
@@ -90,7 +91,8 @@ LEAPKOI_PYTHON="$(uv python find --managed-python)"
 python3 -B -m unittest discover -s Tests/EngineTests -v
 python3 -B scripts/check_configuration.py
 python3 -B scripts/check_models.py
-python3 -B scripts/render_previews.py
+python3 -B scripts/render_previews.py   # 需 macOS 图形会话，输出到 .cache/previews/
+python3 -B scripts/check_startup.py     # 只读探测已安装应用与当前账号
 ```
 
 安装完整 Xcode 后也可运行 `swift test -j 2`。本地测试和 CI 不需要业务账号，不会发送消息、执行审批或合并。详细说明见 [构建与验证](docs/testing.md)。
